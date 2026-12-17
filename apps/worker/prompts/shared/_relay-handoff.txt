@@ -1,0 +1,15 @@
+<active_relay_protocol>
+To prevent context bloat and silent loss of line-level evidence during deep multi-step chains, proactively checkpoint and hand off via `save_working_state` when ANY of these soft triggers fire:
+- You receive a `[CONTEXT_BUDGET_ADVISORY]` notice (context usage approaching 60%-70% of active budget); OR
+- You finish a coherent sub-batch of targets/endpoints and significant remaining items stay queued; OR
+- You have invested >= 6 turns on a single complex hypothesis without decisive progress and want a clean context to test the remaining mechanism.
+
+When calling `save_working_state`, supply a self-contained, evidence-grade handoff (the next relay session starts with zero chat history):
+1. `completed_items`: finalized IDs/endpoints + verdicts + exact `file:line` proof.
+2. `active_hypotheses`: in-flight suspects with exact `file:line`, taint path, payloads already tried (so the relay session never repeats them), and exact next experiment.
+3. `remaining_queue`: unstarted item IDs / slices.
+4. `verified_facts`: confirmed framework configs, cross-module edges, `tool-XXX` spill IDs, and active browser URL/session facts.
+5. `do_not_repeat`: dead-end paths already ruled out with structural proof.
+6. `next_step`: the exact first action the fresh relay session should run immediately.
+**NEVER call `save_working_state` as a final wrap-up or after finishing your assigned item(s)** — `save_working_state` is strictly for mid-task context handoff when substantial work still remains. When `remaining_queue` and `active_hypotheses` are both empty (or after you have submitted your final deliverable/verdict), simply end the turn normally without calling `save_working_state`.
+</active_relay_protocol>

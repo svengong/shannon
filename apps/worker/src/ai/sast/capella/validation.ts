@@ -4,6 +4,7 @@
 // it under the terms of the GNU Affero General Public License version 3
 // as published by the Free Software Foundation.
 
+import { CAPELLA_VERDICT_CONCURRENCY_LIMIT } from '../../../types/run-limits.js';
 import type { AgenticSastReduction } from '../types.js';
 import { SastContractError } from './errors.js';
 import {
@@ -286,7 +287,14 @@ function isResearchAuditCoverage(value: unknown): value is ResearchValue['auditC
   ) {
     return false;
   }
-  return Number(value.completedCount) === Number(value.consideredCount);
+  const considered = Number(value.consideredCount);
+  const completed = Number(value.completedCount);
+  if (completed > considered) return false;
+  if (value.failedCount !== undefined) {
+    if (!hasInteger(value, 'failedCount') || Number(value.failedCount) < 1) return false;
+    return completed >= 1 && completed + Number(value.failedCount) === considered;
+  }
+  return completed === considered;
 }
 
 export function isResearchValue(value: unknown): value is ResearchValue {
@@ -296,6 +304,8 @@ export function isResearchValue(value: unknown): value is ResearchValue {
   const triageCoverage = record.triageCoverage;
   const auditCoverage = record.auditCoverage;
   const coverageIsValid = isResearchCoverage(triageCoverage) && isResearchAuditCoverage(auditCoverage);
+  const expectedFailedAudits =
+    coverageIsValid && auditCoverage.failedCount !== undefined ? auditCoverage.failedCount : 0;
   const reductionMatches =
     reduction === undefined ||
     (coverageIsValid &&
@@ -307,7 +317,8 @@ export function isResearchValue(value: unknown): value is ResearchValue {
       reduction.triageOmittedCount === triageCoverage.omittedCount &&
       reduction.affectedTriageBatchCount === triageCoverage.affectedBatchCount &&
       reduction.auditUnitCount === auditCoverage.consideredCount &&
-      reduction.salvagedAuditSessionCount === auditCoverage.salvagedSessionCount);
+      reduction.salvagedAuditSessionCount === auditCoverage.salvagedSessionCount &&
+      (reduction.failedAuditUnitCount ?? 0) === expectedFailedAudits);
   return (
     Array.isArray(record.flaggedFiles) &&
     record.flaggedFiles.every((file) => typeof file === 'string' && isNormalizedRepositoryPath(file)) &&
@@ -481,6 +492,34 @@ export function isAgenticSastReduction(value: unknown): value is AgenticSastRedu
     );
   }
   if (value.stage === 'research') {
+    const failedAuditValid =
+      value.failedAuditUnitCount === undefined ||
+      (isBoundedCount(value.failedAuditUnitCount) &&
+        Number(value.failedAuditUnitCount) >= 1 &&
+        Number(value.failedAuditUnitCount) <= Number(value.auditUnitCount));
+    const expectedKeys =
+      value.failedAuditUnitCount === undefined
+        ? [
+            'stage',
+            'reason',
+            'triageConsideredCount',
+            'triageClassifiedCount',
+            'triageOmittedCount',
+            'affectedTriageBatchCount',
+            'auditUnitCount',
+            'salvagedAuditSessionCount',
+          ]
+        : [
+            'stage',
+            'reason',
+            'triageConsideredCount',
+            'triageClassifiedCount',
+            'triageOmittedCount',
+            'affectedTriageBatchCount',
+            'auditUnitCount',
+            'salvagedAuditSessionCount',
+            'failedAuditUnitCount',
+          ];
     return (
       value.reason === 'incomplete_research' &&
       hasBoundedCounts(value, [
@@ -491,18 +530,13 @@ export function isAgenticSastReduction(value: unknown): value is AgenticSastRedu
         'auditUnitCount',
         'salvagedAuditSessionCount',
       ]) &&
+      failedAuditValid &&
       Number(value.triageClassifiedCount) + Number(value.triageOmittedCount) === Number(value.triageConsideredCount) &&
-      Number(value.triageOmittedCount) + Number(value.salvagedAuditSessionCount) >= 1 &&
-      hasExactKeys(value, [
-        'stage',
-        'reason',
-        'triageConsideredCount',
-        'triageClassifiedCount',
-        'triageOmittedCount',
-        'affectedTriageBatchCount',
-        'auditUnitCount',
-        'salvagedAuditSessionCount',
-      ])
+      Number(value.triageOmittedCount) +
+        Number(value.salvagedAuditSessionCount) +
+        (value.failedAuditUnitCount !== undefined ? Number(value.failedAuditUnitCount) : 0) >=
+        1 &&
+      hasExactKeys(value, expectedKeys)
     );
   }
   if (value.stage === 'dedupe') {
@@ -524,6 +558,10 @@ export function isAgenticSastReduction(value: unknown): value is AgenticSastRedu
   if (['review', 'critic', 'confirm', 'calibrate'].includes(String(value.stage))) {
     const stage = value.stage as 'review' | 'critic' | 'confirm' | 'calibrate';
     const expectedReason = `incomplete_${stage}`;
+    const maxSalvagedTurnLimit = Math.max(
+      CAPELLA_VERDICT_CONCURRENCY_LIMIT * 2,
+      Number(value.consideredCount) * 2,
+    );
     const countFields = [
       'consideredCount',
       'gradedCount',
@@ -537,7 +575,7 @@ export function isAgenticSastReduction(value: unknown): value is AgenticSastRedu
       value.reason !== expectedReason ||
       !hasBoundedCounts(value, countFields) ||
       Number(value.missingCount) > Number(value.consideredCount) ||
-      Number(value.salvagedTurnLimitCount) > 2 ||
+      Number(value.salvagedTurnLimitCount) > maxSalvagedTurnLimit ||
       Number(value.missingCount) + Number(value.unreadableCount) + Number(value.salvagedTurnLimitCount) < 1
     ) {
       return false;

@@ -7,7 +7,8 @@
 /** Canonical report publication and derived-PDF regeneration. */
 
 import { createHash } from 'node:crypto';
-import { unlink } from 'node:fs/promises';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ASSEMBLED_REPORT_FILENAME,
@@ -21,12 +22,15 @@ import type { ActivityLogger } from '../types/activity-logger.js';
 import type { DistributedReportConfig } from '../types/config.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
 import { isOrderedPartialReasonSet, type PartialReason } from '../types/run-state.js';
+import { atomicRemove, atomicWrite } from '../utils/file-io.js';
+import { WorkspaceLockLostError } from '../utils/workspace-lock.js';
 import type { ExactOutputCommit, ExactOutputFile } from './exact-output-commit.js';
 import { writeAndCommitExactFiles } from './exact-output-commit.js';
 import { orderFindings } from './finding-order.js';
 import { readCommittedFile, withGitRepoLock } from './git-manager.js';
 import { type PdfProvenance, pdfProvenanceIsCurrent, readPdfProvenance, renderReportPdf } from './pdf-renderer.js';
 import { buildReportCoverage, type ReportData, renderReport } from './report-renderer.js';
+import type { SastSummary } from './sast-summary.js';
 import { renderSarif } from './sarif-renderer.js';
 
 const FINALIZATION_SCHEMA_VERSION = 1;
@@ -179,6 +183,7 @@ function canonicalizeReport(args: {
   readonly exploit: boolean;
   readonly partialReasons: readonly PartialReason[];
   readonly reconciliationFailedClasses?: readonly ReconciliationClass[];
+  readonly sast?: SastSummary;
 }): ReportData {
   if (!isOrderedPartialReasonSet(args.partialReasons)) {
     throw new ReportFinalizationIntegrityError('finalization-partial-reasons-invalid');
@@ -193,8 +198,12 @@ function canonicalizeReport(args: {
   ) {
     throw new ReportFinalizationIntegrityError('finalization-failed-class-set-mismatch');
   }
+  // Workflow-owned SAST roll-up wins over whatever the model wrote; absent means "no SAST ran", and
+  // the renderer then emits no section at all.
+  const sast = args.sast ?? args.report.sast;
   return {
     ...args.report,
+    ...(sast !== undefined && { sast }),
     report_meta: {
       ...args.report.report_meta,
       exploit: args.exploit,
@@ -327,11 +336,13 @@ async function readExistingFinalization(args: {
   return { manifest: decoded, manifestContents: read.contents, sarif };
 }
 
-/**
- * Finalize all canonical report outputs in one exact-path commit, then regenerate the uncommitted
- * PDF from those same canonical bytes. PDF failure is warning-only and cannot change the commit.
- */
-export async function finalizeReport(args: {
+export interface CanonicalReportCommitResult {
+  readonly canonicalReport: ReportData;
+  readonly commit: ExactOutputCommit;
+  readonly manifest: ReportFinalizationManifest;
+}
+
+export interface CommitCanonicalReportArgs {
   readonly deliverablesDir: string;
   readonly exploit: boolean;
   readonly partialReasons: readonly PartialReason[];
@@ -339,17 +350,21 @@ export async function finalizeReport(args: {
   readonly reportConfig: DistributedReportConfig;
   readonly workspaceName: string;
   readonly logger: ActivityLogger;
-  readonly templatePath?: string;
-  readonly renderPdf?: typeof renderReportPdf;
+  /** Agentic SAST roll-up surfaced as an explicitly out-of-scope section. */
+  readonly sast?: SastSummary;
   readonly renderSarif?: typeof renderSarif;
   /** Used only after ordinary SARIF attempts have exhausted their Temporal retry policy. */
   readonly degradedSarif?: boolean;
-  /** Durable provenance from an earlier successful PDF publication, when available. */
-  readonly priorPdfProvenance?: PdfProvenance;
   readonly afterCommit?: (commit: { commitHash: string; changedPaths: readonly string[] }) => void | Promise<void>;
-}): Promise<FinalizeReportResult> {
-  const warnings: string[] = [];
-  const finalized = await withGitRepoLock(async () => {
+}
+
+/**
+ * Commit canonical report.json, markdown, SARIF, and finalization manifest under `withGitRepoLock`.
+ */
+export async function commitCanonicalReportOutputs(
+  args: CommitCanonicalReportArgs,
+): Promise<CanonicalReportCommitResult> {
+  return await withGitRepoLock(async () => {
     const reportRead = await readCommittedFile(args.deliverablesDir, REPORT_JSON_FILENAME);
     if (reportRead.state !== 'present') {
       throw new ReportFinalizationIntegrityError('finalization-report-unreadable');
@@ -361,6 +376,7 @@ export async function finalizeReport(args: {
       ...(args.reconciliationFailedClasses !== undefined && {
         reconciliationFailedClasses: args.reconciliationFailedClasses,
       }),
+      ...(args.sast !== undefined && { sast: args.sast }),
     });
     const canonicalJson = `${JSON.stringify(canonicalReport, null, 2)}\n`;
     const markdown = renderReport(canonicalReport);
@@ -434,7 +450,175 @@ export async function finalizeReport(args: {
     );
     return { canonicalReport, commit, manifest };
   });
+}
 
+export type PdfTempRenderResult =
+  | { readonly ok: true; readonly pdfBytes: Buffer }
+  | { readonly ok: false; readonly error: unknown };
+
+/**
+ * Compile the PDF into a temporary container-local path without holding any workspace or git lock.
+ */
+export async function renderReportPdfToBuffer(args: {
+  readonly canonicalReport: ReportData;
+  readonly templatePath?: string;
+  readonly renderPdf?: typeof renderReportPdf;
+  readonly signal?: AbortSignal;
+}): Promise<PdfTempRenderResult> {
+  const renderPdf = args.renderPdf ?? renderReportPdf;
+  const templatePath = args.templatePath ?? TYPST_TEMPLATE;
+  let workDir: string | undefined;
+  try {
+    if (args.signal?.aborted) {
+      return { ok: false, error: new Error('PDF render cancelled') };
+    }
+    workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shannon-pdf-publish-'));
+    const tempPdfPath = path.join(workDir, ASSEMBLED_REPORT_PDF_FILENAME);
+    await renderPdf({
+      reportData: args.canonicalReport,
+      templatePath,
+      outputPath: tempPdfPath,
+      ...(args.signal !== undefined && { signal: args.signal }),
+    });
+    const pdfBytes = await fs.readFile(tempPdfPath);
+    return { ok: true, pdfBytes };
+  } catch (error) {
+    if (error instanceof WorkspaceLockLostError) throw error;
+    return { ok: false, error };
+  } finally {
+    if (workDir !== undefined) {
+      await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Publish a pre-rendered PDF atomically into deliverables or reconcile stale PDF state on failure.
+ */
+export async function publishRenderedReportPdf(args: {
+  readonly deliverablesDir: string;
+  readonly canonicalReportSha256: string;
+  readonly renderOutcome: PdfTempRenderResult;
+  readonly logger: ActivityLogger;
+  readonly templatePath?: string;
+  readonly priorPdfProvenance?: PdfProvenance;
+}): Promise<{
+  readonly pdfGenerated: boolean;
+  readonly pdfProvenance: PdfProvenance | null;
+  readonly warnings: readonly string[];
+}> {
+  const warnings: string[] = [];
+  let pdfGenerated = false;
+  let pdfProvenance: PdfProvenance | null = null;
+  const pdfPath = path.join(args.deliverablesDir, ASSEMBLED_REPORT_PDF_FILENAME);
+  const templatePath = args.templatePath ?? TYPST_TEMPLATE;
+
+  if (args.renderOutcome.ok) {
+    try {
+      await atomicWrite(pdfPath, args.renderOutcome.pdfBytes);
+      pdfProvenance = await readPdfProvenance({
+        pdfPath,
+        canonicalReportSha256: args.canonicalReportSha256,
+        templatePath,
+      });
+      pdfGenerated = true;
+      return { pdfGenerated, pdfProvenance, warnings };
+    } catch (error) {
+      if (error instanceof WorkspaceLockLostError) throw error;
+      return await handlePdfRenderFailure({
+        error,
+        pdfPath,
+        canonicalReportSha256: args.canonicalReportSha256,
+        templatePath,
+        logger: args.logger,
+        warnings,
+        ...(args.priorPdfProvenance !== undefined && { priorPdfProvenance: args.priorPdfProvenance }),
+      });
+    }
+  }
+
+  return await handlePdfRenderFailure({
+    error: args.renderOutcome.error,
+    pdfPath,
+    canonicalReportSha256: args.canonicalReportSha256,
+    templatePath,
+    logger: args.logger,
+    warnings,
+    ...(args.priorPdfProvenance !== undefined && { priorPdfProvenance: args.priorPdfProvenance }),
+  });
+}
+
+async function handlePdfRenderFailure(args: {
+  readonly error: unknown;
+  readonly pdfPath: string;
+  readonly canonicalReportSha256: string;
+  readonly templatePath: string;
+  readonly logger: ActivityLogger;
+  readonly warnings: string[];
+  readonly priorPdfProvenance?: PdfProvenance;
+}): Promise<{
+  readonly pdfGenerated: boolean;
+  readonly pdfProvenance: PdfProvenance | null;
+  readonly warnings: readonly string[];
+}> {
+  let pdfProvenance: PdfProvenance | null = null;
+  const error = args.error;
+  const label = error instanceof Error ? ((error as NodeJS.ErrnoException).code ?? error.name) : 'unknown error';
+  const warning = `The PDF report could not be produced (${label}). The Markdown report and the structured findings are unaffected.`;
+  args.warnings.push(warning);
+  args.logger.warn(warning);
+  // Keep an old PDF only when its bytes still prove out against the current canonical report;
+  // otherwise remove it so a stale PDF is never served alongside fresh JSON and Markdown.
+  const canPreservePriorPdf =
+    args.priorPdfProvenance !== undefined &&
+    (await pdfProvenanceIsCurrent({
+      pdfPath: args.pdfPath,
+      canonicalReportSha256: args.canonicalReportSha256,
+      provenance: args.priorPdfProvenance,
+      templatePath: args.templatePath,
+    }));
+  if (canPreservePriorPdf) {
+    pdfProvenance = args.priorPdfProvenance;
+  } else {
+    await atomicRemove(args.pdfPath).catch((cleanupError: unknown) => {
+      if (cleanupError instanceof WorkspaceLockLostError) throw cleanupError;
+      if (cleanupError instanceof Error && (cleanupError as NodeJS.ErrnoException).code === 'ENOENT') return;
+      const cleanupLabel =
+        cleanupError instanceof Error
+          ? ((cleanupError as NodeJS.ErrnoException).code ?? cleanupError.name)
+          : 'unknown error';
+      const cleanupWarning = `An out-of-date PDF could not be deleted (${cleanupLabel}). Ignore any PDF in this workspace and use the Markdown report.`;
+      args.warnings.push(cleanupWarning);
+      args.logger.warn(cleanupWarning);
+    });
+  }
+  return { pdfGenerated: false, pdfProvenance, warnings: args.warnings };
+}
+
+/**
+ * Finalize all canonical report outputs in one exact-path commit, then regenerate the uncommitted
+ * PDF from those same canonical bytes. PDF failure is warning-only and cannot change the commit.
+ */
+export async function finalizeReport(args: {
+  readonly deliverablesDir: string;
+  readonly exploit: boolean;
+  readonly partialReasons: readonly PartialReason[];
+  readonly reconciliationFailedClasses?: readonly ReconciliationClass[];
+  readonly reportConfig: DistributedReportConfig;
+  readonly workspaceName: string;
+  readonly logger: ActivityLogger;
+  readonly templatePath?: string;
+  readonly renderPdf?: typeof renderReportPdf;
+  readonly renderSarif?: typeof renderSarif;
+  /** Used only after ordinary SARIF attempts have exhausted their Temporal retry policy. */
+  readonly degradedSarif?: boolean;
+  /** Durable provenance from an earlier successful PDF publication, when available. */
+  readonly priorPdfProvenance?: PdfProvenance;
+  readonly afterCommit?: (commit: { commitHash: string; changedPaths: readonly string[] }) => void | Promise<void>;
+}): Promise<FinalizeReportResult> {
+  const finalized = await commitCanonicalReportOutputs(args);
+
+  const warnings: string[] = [];
   let pdfGenerated = false;
   let pdfProvenance: PdfProvenance | null = null;
   const pdfPath = path.join(args.deliverablesDir, ASSEMBLED_REPORT_PDF_FILENAME);
@@ -450,34 +634,18 @@ export async function finalizeReport(args: {
     pdfProvenance = await readPdfProvenance({ pdfPath, canonicalReportSha256, templatePath });
     pdfGenerated = true;
   } catch (error) {
-    const label = error instanceof Error ? ((error as NodeJS.ErrnoException).code ?? error.name) : 'unknown error';
-    const warning = `The PDF report could not be produced (${label}). The Markdown report and the structured findings are unaffected.`;
-    warnings.push(warning);
-    args.logger.warn(warning);
-    // Keep an old PDF only when its bytes still prove out against the current canonical report;
-    // otherwise remove it so a stale PDF is never served alongside fresh JSON and Markdown.
-    const canPreservePriorPdf =
-      args.priorPdfProvenance !== undefined &&
-      (await pdfProvenanceIsCurrent({
-        pdfPath,
-        canonicalReportSha256,
-        provenance: args.priorPdfProvenance,
-        templatePath,
-      }));
-    if (canPreservePriorPdf) {
-      pdfProvenance = args.priorPdfProvenance;
-    } else {
-      await unlink(pdfPath).catch((cleanupError: unknown) => {
-        if (cleanupError instanceof Error && (cleanupError as NodeJS.ErrnoException).code === 'ENOENT') return;
-        const cleanupLabel =
-          cleanupError instanceof Error
-            ? ((cleanupError as NodeJS.ErrnoException).code ?? cleanupError.name)
-            : 'unknown error';
-        const cleanupWarning = `An out-of-date PDF could not be deleted (${cleanupLabel}). Ignore any PDF in this workspace and use the Markdown report.`;
-        warnings.push(cleanupWarning);
-        args.logger.warn(cleanupWarning);
-      });
-    }
+    if (error instanceof WorkspaceLockLostError) throw error;
+    const failureOutcome = await handlePdfRenderFailure({
+      error,
+      pdfPath,
+      canonicalReportSha256,
+      templatePath,
+      logger: args.logger,
+      warnings,
+      ...(args.priorPdfProvenance !== undefined && { priorPdfProvenance: args.priorPdfProvenance }),
+    });
+    pdfGenerated = failureOutcome.pdfGenerated;
+    pdfProvenance = failureOutcome.pdfProvenance;
   }
 
   return { commit: finalized.commit, manifest: finalized.manifest, pdfGenerated, pdfProvenance, warnings };

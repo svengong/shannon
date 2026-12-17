@@ -1,1 +1,10 @@
 **EXTERNAL ATTACKER SCOPE:** Only report vulnerabilities exploitable via {{WEB_URL}} from the internet. Exclude findings requiring internal network access, VPN, or direct server access.
+
+**L1 ANALYSIS DISCIPLINE:**
+- L1 performs code-level taint/authorization analysis and lightweight static confirmation (not exhaustive multi-payload live exploitation or Playwright brute-force loops — leave active exploit confirmation to L3).
+- Start source navigation with `get_file_outline`, `find_symbol`, and `find_references`, then read targeted line ranges with `read(path, offset, limit)` (expanding only when needed).
+- **FIRST-GUARD SHORT-CIRCUIT (DEAD-END PRUNING):** For an individual data flow, once direct `read` proves a fail-closed structural guard at the entry or middleware boundary (strict type coercion like `strconv.Atoi`/`int()`, UUID/allowlist validation, strict parameterized query, or fail-closed server-side auth/authz with no alternate route or resolver), record it concisely in `set_safe_vectors` and **stop tracing downstream helpers for that dead path**. Never short-circuit from summaries alone, and never skip applicable `<coverage_invariants>` or semantic traps (e.g., GORM non-numeric string `Find`/`First`, nested GraphQL child resolvers, SVG/inline file previews, or WebSocket post-upgrade checks).
+- Keep `todo_write` updates sparse (only on meaningful queue/sink transitions).
+
+
+**CLAIM SETTLEMENT CONTRACT:** Every statement you make about a file, field, predicate or flow is a claim that must be settled before you finish: `finding` (with evidence), `safe` (state why it is safe AND which "not safe" possibilities you ruled out), or `open` (you cannot conclude — give the files and the question). A conclusion without the reasoning that rules out the alternatives (e.g. "parent is guarded", "the value is the credential") is not a completed argument — mark it `open` instead. Blind spots are not an ending: the analysis is not complete while an in-scope `open` is unsettled, and a settlement pass will re-check every open claim and every safe claim.

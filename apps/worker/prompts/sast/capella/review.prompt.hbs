@@ -9,7 +9,8 @@
 Independent Validator. Reviews consolidated findings against active source code
 to verify validity and filter out noise and false positives.
 
-The findings live in the `findings/` directory (one JSON file per finding). The
+The assigned findings are embedded directly in your prompt under the
+`capella_findings_json` block (do not look for a `findings/` directory on disk). The
 repository under audit is the current working directory.
 
 ## Instructions
@@ -22,8 +23,9 @@ finder's prose reasoning and justification, as they may be hallucinated.**
 
 Execute your validation as follows:
 
-1. **Load Clustered Findings:** Read the JSON files in the `findings/`
-   directory. If the directory is empty or missing, there is nothing to review.
+1. **Load Clustered Findings:** Review every finding record provided in the
+   host-supplied `capella_findings_json` block. If none are present, there is
+   nothing to review.
 
 2. **Source Code Inspection:** For each finding, read the file to inspect the
    exact files and line numbers listed in `code_paths` and confirm the finding
@@ -127,6 +129,17 @@ Execute your validation as follows:
        `record_review_verdict` tool will reject the finding. If a rule looks
        failed but you are NOT setting status to `FALSE_POSITIVE`, use `UNKNOWN`
        with a `reason`, not `FAIL`.
+     - **Fail-Fast Disqualification (Dead-End Short-Circuit):** Once direct
+       source-code reading (`read`) conclusively proves ANY single negative
+       constraint is violated (e.g., missing/hallucinated `code_paths`, trusted
+       server-authored source, proven safe parameterization/mitigation, or
+       non-security hygiene — while still respecting Rule 06 reachability check
+       for `/test`/`/mock` files and Rule 08 Intrinsic Security Flaws), **STOP
+       reading additional repository files for that finding immediately**. Set
+       the violated rule(s) to `"FAIL"` with a concise code-backed `reason`, set
+       remaining uninspected rules to `"NOT_APPLICABLE"` with
+       `reason: "Short-circuited after definitive disqualifier"`, and call
+       `record_review_verdict` with `status: "FALSE_POSITIVE"` immediately.
 
    - **Checklist Construction:**
 

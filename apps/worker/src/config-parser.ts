@@ -10,8 +10,16 @@ import type { FormatsPlugin } from 'ajv-formats';
 import yaml from 'js-yaml';
 import { fs } from 'zx';
 import { PentestError } from './services/error-handling.js';
-import type { Authentication, Config, DistributedConfig, Rule } from './types/config.js';
+import type {
+  Authentication,
+  ConcurrencyConfig,
+  Config,
+  DistributedConcurrencyConfig,
+  DistributedConfig,
+  Rule,
+} from './types/config.js';
 import { ErrorCode } from './types/errors.js';
+import { CONCURRENCY_FIELD_LIMITS, validateLaneCombo } from './types/run-limits.js';
 
 /**
  * Parses and validates scan configuration YAML against config-schema.json, then
@@ -403,7 +411,8 @@ const validateConfig = (config: Config): void => {
     !!config.agentic_sast ||
     config.exploit !== undefined ||
     !!config.report ||
-    !!config.rules_of_engagement;
+    !!config.rules_of_engagement ||
+    !!config.concurrency;
   if (!hasAnySteering) {
     console.warn('⚠️  Configuration file contains no steering fields. The pentest will run with all defaults.');
   } else if (config.rules && !config.rules.avoid && !config.rules.focus) {
@@ -522,7 +531,53 @@ const performSecurityValidation = (config: Config): void => {
       }
     }
   }
+
+  if (config.concurrency) {
+    const parsedConcurrency = parseConcurrencyConfig(config.concurrency, true);
+    const combo = validateLaneCombo(parsedConcurrency.max_lanes, parsedConcurrency.lane_instances, {
+      maxLabel: 'concurrency.max_lanes',
+      instancesLabel: 'concurrency.lane_instances',
+    });
+    if (!combo.ok) {
+      throw new PentestError(
+        combo.error,
+        'config',
+        false,
+        { field: 'concurrency' },
+        ErrorCode.CONFIG_VALIDATION_FAILED,
+      );
+    }
+  }
 };
+
+type ConcurrencyField = keyof typeof CONCURRENCY_FIELD_LIMITS;
+
+function parseConcurrencyConfig(
+  raw: ConcurrencyConfig,
+  strict: boolean,
+): DistributedConcurrencyConfig {
+  const result: DistributedConcurrencyConfig = {};
+  for (const field of Object.keys(CONCURRENCY_FIELD_LIMITS) as ConcurrencyField[]) {
+    const value = raw[field];
+    if (value === undefined) continue;
+    const max = CONCURRENCY_FIELD_LIMITS[field];
+    const parsed = typeof value === 'number' ? value : Number(String(value).trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > max) {
+      if (strict) {
+        throw new PentestError(
+          `concurrency.${field} must be a whole number from 1 to ${max}.`,
+          'config',
+          false,
+          { field: `concurrency.${field}`, value, max },
+          ErrorCode.CONFIG_VALIDATION_FAILED,
+        );
+      }
+      continue;
+    }
+    result[field] = parsed;
+  }
+  return result;
+}
 
 /** Human-readable rule label, e.g. "Focus rule 1" — 1-based to match how an operator counts them. */
 function ruleLabel(ruleType: string, index: number): string {
@@ -694,6 +749,7 @@ export const distributeConfig = (config: Config | null): DistributedConfig => {
   };
 
   const rules_of_engagement = config?.rules_of_engagement?.trim() ?? '';
+  const concurrency = config?.concurrency ? parseConcurrencyConfig(config.concurrency, false) : undefined;
 
   return {
     avoid: avoid.map(sanitizeRule),
@@ -704,6 +760,7 @@ export const distributeConfig = (config: Config | null): DistributedConfig => {
     exploit,
     report,
     rules_of_engagement,
+    ...(concurrency && Object.keys(concurrency).length > 0 && { concurrency }),
   };
 };
 

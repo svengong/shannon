@@ -1,0 +1,18 @@
+{
+  "name": "@shannon/contracts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./layers": "./dist/layers.js",
+    "./risk-queue": "./dist/risk-queue.js",
+    "./prompts": "./dist/prompts.js",
+    "./studio": "./dist/studio.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  }
+}

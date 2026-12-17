@@ -27,6 +27,7 @@ import {
   safeIdentityLabel,
   type TraceActor,
 } from './actor-projection.js';
+import { type AgentScope, agentScopeLabel, agentScopeSlug, toAgentScope } from './agent-scope.js';
 import { LogStream, warnAgentLoggingFailure, warnLoggingFailure } from './log-stream.js';
 import { type OperationalStageTiming, summarizeOperationalMetrics } from './operational-summary.js';
 import {
@@ -200,6 +201,8 @@ function formatToolName(tool: string): string {
 
 /** One self-describing first line per per-agent file, appended once when its lease opens. */
 const AGENT_LOG_HEADER_PREFIX = '=== Shannon agent log: ';
+/** Error constructor names are closed ASCII identifiers; anything else is unsafe for logs. */
+const SAFE_ERROR_CLASS_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 function agentLogHeader(slug: string): string {
   return `${AGENT_LOG_HEADER_PREFIX}${slug} ===`;
@@ -210,6 +213,7 @@ export class WorkflowLogger {
   private readonly logPath: string;
   private readonly sessionMetadata: SessionMetadata;
   private logStream: LogStream | null = null;
+  private readonly pendingAgentLeases = new Map<string, Promise<void>>();
   private initializePromise: Promise<void> | null = null;
   private workflowId: string | undefined;
   // A pipeline agent's file lease, held from its start line to its end line so the agent's own
@@ -294,6 +298,95 @@ export class WorkflowLogger {
   }
 
   /**
+   * A flushed, best-effort structural line announcing a stage's sharding decision (item count vs
+   * session count) right after reuse resolution, so the effective concurrency is visible even when
+   * it differs from the configured default. `detail` is a closed label, not free text.
+   */
+  static async logAgenticSastShardPlan(
+    workflowLogPath: string,
+    stage: CapellaStage,
+    detail: 'review-shard' | 'critic-shard' | 'confirm-shard' | 'calibrate-shard',
+    itemCount: number,
+    shardCount: number,
+  ): Promise<void> {
+    const safeItems = isSafeCount(itemCount) ? itemCount : 0;
+    const safeShards = isSafeCount(shardCount) ? shardCount : 1;
+    await WorkflowLogger.writeStageStructuralLine(
+      workflowLogPath,
+      stage,
+      `[${new Date().toISOString().replace('T', ' ').slice(0, 19)}] [AGENTIC-SAST] ${CAPELLA_STAGE_LABELS[stage]}: ${detail} plan (${safeItems} items across ${safeShards} sessions)`,
+    );
+  }
+
+  /**
+   * A flushed, best-effort structural line recording a sharded stage's failure mix — failed shard
+   * count and each shard's error class — before the first error propagates. Constructor names only:
+   * no messages or stacks, which carry agent-produced text.
+   */
+  static async logAgenticSastShardFailure(
+    workflowLogPath: string,
+    stage: CapellaStage,
+    detail: 'review-shard' | 'critic-shard' | 'confirm-shard' | 'calibrate-shard',
+    shardCount: number,
+    failedCount: number,
+    errorClasses: readonly string[],
+  ): Promise<void> {
+    const safeShards = isSafeCount(shardCount) ? shardCount : 1;
+    const safeFailed = isSafeCount(failedCount) ? failedCount : 1;
+    const safeClasses = errorClasses.map((name) => (SAFE_ERROR_CLASS_PATTERN.test(name) ? name : 'unknown')).join(',');
+    await WorkflowLogger.writeStageStructuralLine(
+      workflowLogPath,
+      stage,
+      `[${new Date().toISOString().replace('T', ' ').slice(0, 19)}] [AGENTIC-SAST] ${CAPELLA_STAGE_LABELS[stage]}: ${detail} failure (${safeFailed} of ${safeShards} sessions failed, classes=${safeClasses})`,
+    );
+  }
+
+  /**
+   * A flushed structural line recording a sharded exploit lane's failure mix into the combined log
+   * (and the class's exploit role log if valid), without misattributing it to `[AGENTIC-SAST]`.
+   */
+  static async logLaneShardFailure(
+    workflowLogPath: string,
+    vulnClass: string,
+    shardCount: number,
+    failedCount: number,
+    errorClasses: readonly string[],
+  ): Promise<void> {
+    const safeShards = isSafeCount(shardCount) ? shardCount : 1;
+    const safeFailed = isSafeCount(failedCount) ? failedCount : 1;
+    const safeClasses = errorClasses.map((name) => (SAFE_ERROR_CLASS_PATTERN.test(name) ? name : 'unknown')).join(',');
+    const safeClass = /^[a-z]{2,16}$/u.test(vulnClass) ? vulnClass : 'unknown';
+    const line = `[${new Date().toISOString().replace('T', ' ').slice(0, 19)}] [LANE-SHARD] ${safeClass}-exploit: lane-shard failure (${safeFailed} of ${safeShards} instances failed, classes=${safeClasses})`;
+    await WorkflowLogger.writeLine(workflowLogPath, line, true);
+    const slug = safeAgentFileSlug(`${safeClass}-exploit`);
+    if (slug !== undefined) await WorkflowLogger.fanOutLine(workflowLogPath, slug, line, true);
+  }
+
+  /**
+   * One flushed structural line for the L1 claim-settlement pass (per vuln class): how many open
+   * claims (blind spots) and asserted-safe claims it received, whether it settled, and how many
+   * survived. Single stable key=value line so benchmark telemetry can count unresolved claims.
+   */
+  static async logL1Settlement(
+    workflowLogPath: string,
+    vulnClass: string,
+    summary: {
+      readonly openClaims: number;
+      readonly safeClaims: number;
+      readonly settled: boolean;
+      readonly findingsFromSettlement: number;
+      readonly safeClaimsAfterSettlement: number;
+      readonly unresolvedBlindSpots: number;
+    },
+  ): Promise<void> {
+    const safeClass = /^[a-z]{2,16}$/u.test(vulnClass) ? vulnClass : 'unknown';
+    const line = `[${new Date().toISOString().replace('T', ' ').slice(0, 19)}] [L1-SETTLEMENT] ${safeClass}: open=${summary.openClaims} safe=${summary.safeClaims} settled=${summary.settled ? 'yes' : 'no'} findings_from_settlement=${summary.findingsFromSettlement} safe_after_settlement=${summary.safeClaimsAfterSettlement} unresolved=${summary.unresolvedBlindSpots}`;
+    await WorkflowLogger.writeLine(workflowLogPath, line, true);
+    const slug = safeAgentFileSlug(`${safeClass}-vuln`);
+    if (slug !== undefined) await WorkflowLogger.fanOutLine(workflowLogPath, slug, line, true);
+  }
+
+  /**
    * Acquire a per-agent file's lease and ensure its header is present. `appendIfAbsent` makes the
    * header idempotent, so reopening the same file across a Temporal retry or a resumed run never
    * duplicates it. Returns `null` on any failure rather than throwing, since an agent whose own
@@ -358,13 +451,18 @@ export class WorkflowLogger {
   }
 
   /** `[parent] task: started subagent "entry point mapper"` — the single delegation line. */
-  static async logDelegationStart(workflowLogPath: string, parent: LoggableAgentName, child: string): Promise<void> {
-    if (!isLoggableAgentName(parent)) return;
+  static async logDelegationStart(
+    workflowLogPath: string,
+    parent: LoggableAgentName | AgentScope,
+    child: string,
+  ): Promise<void> {
+    const scope = toAgentScope(parent);
+    if (!isLoggableAgentName(scope.role)) return;
     const identity = safeIdentityLabel(child);
     if (identity === undefined) return;
     await WorkflowLogger.writeProjectedTraceLine(
       workflowLogPath,
-      { kind: 'agent', agent: parent },
+      { kind: 'agent', agent: scope.role, ...(scope.instance !== undefined && { instance: scope.instance }) },
       (prefix) => `[${WorkflowLogger.traceTimestamp()}] [${prefix}] task: started subagent "${identity}"`,
     );
   }
@@ -637,20 +735,41 @@ export class WorkflowLogger {
     );
   }
 
-  private async ensureAgentLease(agentName: LoggableAgentName): Promise<void> {
-    const slug = safeAgentFileSlug(agentName);
-    if (slug === undefined || this.agentLeases.has(slug)) return;
-    const lease = await WorkflowLogger.openAgentLease(this.logPath, slug);
-    if (lease !== null) this.agentLeases.set(slug, lease);
+  private async ensureAgentLease(slug: string): Promise<void> {
+    if (this.agentLeases.has(slug)) return;
+    let inflight = this.pendingAgentLeases.get(slug);
+    if (!inflight) {
+      inflight = (async () => {
+        const lease = await WorkflowLogger.openAgentLease(this.logPath, slug);
+        if (lease !== null) this.agentLeases.set(slug, lease);
+      })().finally(() => {
+        this.pendingAgentLeases.delete(slug);
+      });
+      this.pendingAgentLeases.set(slug, inflight);
+    }
+    await inflight;
   }
 
-  private async releaseAgentLease(agentName: LoggableAgentName): Promise<void> {
-    const slug = safeAgentFileSlug(agentName);
-    if (slug === undefined) return;
+  private async releaseAgentLease(slug: string): Promise<void> {
+    const inflight = this.pendingAgentLeases.get(slug);
+    if (inflight) {
+      await inflight.catch(() => undefined);
+    }
     const lease = this.agentLeases.get(slug);
-    if (lease === undefined) return;
-    this.agentLeases.delete(slug);
-    await lease.release().catch(warnAgentLoggingFailure);
+    if (lease !== undefined) {
+      this.agentLeases.delete(slug);
+      await lease.release().catch(warnAgentLoggingFailure);
+    }
+    // Once the final held agent lease closes, release the combined log stream too so
+    // long-running workers never accumulate open file descriptors across completed agents.
+    if (this.agentLeases.size === 0 && this.pendingAgentLeases.size === 0 && this.logStream !== null) {
+      await this.initializePromise?.catch(() => undefined);
+      if (this.logStream !== null) {
+        await this.logStream.release().catch(warnLoggingFailure);
+        this.logStream = null;
+        this.initializePromise = null;
+      }
+    }
   }
 
   /**
@@ -659,9 +778,10 @@ export class WorkflowLogger {
    * file handle never outlives the activity. A normal end has already released it, making this a
    * no-op.
    */
-  async releaseAgentLog(agentName: LoggableAgentName): Promise<void> {
-    if (!isLoggableAgentName(agentName)) return;
-    await this.releaseAgentLease(agentName);
+  async releaseAgentLog(scope: AgentScope | LoggableAgentName): Promise<void> {
+    const slug = agentScopeSlug(toAgentScope(scope));
+    if (slug === undefined) return;
+    await this.releaseAgentLease(slug);
   }
 
   /**
@@ -669,13 +789,23 @@ export class WorkflowLogger {
    * per-agent lease opens on `start`, before the header line, and is released on `end`, after the
    * closing line, so the file stays open for the agent's own duration rather than reopening per
    * trace line.
+   *
+   * The rendered name and the owning file both come from the scope, so a lane instance writes
+   * `[injection-exploit#2]` to `agents/injection-instance-2.log` while an unsharded agent keeps
+   * writing `[injection-exploit]` to `agents/injection-exploit.log`.
    */
-  async logAgent(agentName: LoggableAgentName, event: 'start' | 'end', details: AgentLogDetails = {}): Promise<void> {
-    if (!isLoggableAgentName(agentName)) return;
+  async logAgent(
+    scope: AgentScope | LoggableAgentName,
+    event: 'start' | 'end',
+    details: AgentLogDetails = {},
+  ): Promise<void> {
+    const agent = toAgentScope(scope);
+    if (!isLoggableAgentName(agent.role)) return;
+    const label = agentScopeLabel(agent);
     let message: string;
     if (event === 'start') {
       const attempt = isSafeCount(details.attemptNumber ?? 1) ? (details.attemptNumber ?? 1) : 1;
-      message = `${agentName}: Starting (attempt ${attempt})`;
+      message = `${label}: Starting (attempt ${attempt})`;
     } else {
       const status = details.success === false ? 'Failed' : 'Completed';
       const code = details.success === false && details.errorCode !== undefined ? ` (${details.errorCode})` : '';
@@ -685,29 +815,31 @@ export class WorkflowLogger {
         outcomeDetails.push(`$${Math.max(0, details.cost_usd).toFixed(4)}`);
       }
       const suffix = outcomeDetails.length === 0 ? '' : ` (${outcomeDetails.join(', ')})`;
-      message = `${agentName}: ${status}${code}${suffix}`;
+      message = `${label}: ${status}${code}${suffix}`;
     }
+    const slug = agentScopeSlug(agent);
     // Open the lease before the start line so the file's header lands first and the agent's
     // trace lines through the run ride an already-open handle.
-    if (event === 'start') await this.ensureAgentLease(agentName);
+    if (event === 'start' && slug !== undefined) await this.ensureAgentLease(slug);
     const line = `[${this.formatLogTime()}] [AGENT] ${message}`;
     await this.withStream((stream) => stream.write(`${line}\n`));
-    const slug = safeAgentFileSlug(agentName);
     if (slug !== undefined) await WorkflowLogger.fanOutLine(this.logPath, slug, line, false);
     // Release after the end line so the closing line still rides the lease.
-    if (event === 'end') await this.releaseAgentLease(agentName);
+    if (event === 'end' && slug !== undefined) await this.releaseAgentLease(slug);
   }
 
   /** A one-line, closed-vocabulary error record for an agent attempt, written to both the combined and per-agent logs. */
   async logAgentError(
-    agentName: LoggableAgentName,
+    scope: AgentScope | LoggableAgentName,
     code: ErrorCode,
     category: string,
     attempt: number,
     durationMs: number,
     turns: number,
   ): Promise<void> {
-    if (!isLoggableAgentName(agentName)) return;
+    const agent = toAgentScope(scope);
+    if (!isLoggableAgentName(agent.role)) return;
+    const label = agentScopeLabel(agent);
     const safe = safeErrorFromCode(code);
     const safeAttempt = isSafeCount(attempt) ? attempt : 0;
     const safeTurns = isSafeCount(turns) ? turns : 0;
@@ -715,9 +847,9 @@ export class WorkflowLogger {
     const safeCategory = /^(?:config|network|prompt|filesystem|validation|unknown)$/u.test(category)
       ? category
       : 'unknown';
-    const line = `[${this.formatLogTime()}] [${agentName}] [ERROR] ${safe.code} (${safeCategory}, attempt ${safeAttempt}, ${formatDuration(safeDuration)}, ${safeTurns} turns)`;
+    const line = `[${this.formatLogTime()}] [${label}] [ERROR] ${safe.code} (${safeCategory}, attempt ${safeAttempt}, ${formatDuration(safeDuration)}, ${safeTurns} turns)`;
     await this.withStream((stream) => stream.write(`${line}\n`));
-    const slug = safeAgentFileSlug(agentName);
+    const slug = agentScopeSlug(agent);
     if (slug !== undefined) await WorkflowLogger.fanOutLine(this.logPath, slug, line, false);
   }
 

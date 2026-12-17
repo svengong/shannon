@@ -34,7 +34,10 @@ export const DEFAULT_AUDIT_DIR = './workspaces';
  */
 export const INTERNAL_DIR = '.shannon';
 
-/** Filename of the assembled report inside the deliverables dir (internal, source of the surfaced copy) */
+/** Provisional concatenated per-class deliverables assembled as input to the report agent */
+export const REPORT_EVIDENCE_INPUT_FILENAME = 'comprehensive_security_assessment_report.input.md';
+
+/** Filename of the assembled final report inside the deliverables dir (written only by report finalization) */
 export const ASSEMBLED_REPORT_FILENAME = 'comprehensive_security_assessment_report.md';
 
 /** Filename of the compiled PDF report inside the deliverables dir (internal, source of the surfaced copy) */

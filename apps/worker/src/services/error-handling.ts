@@ -13,7 +13,16 @@ import {
   type ProviderFailure,
   type ProviderFailureCategory,
 } from '../types/errors.js';
+import { RunStateError } from '../types/run-state.js';
 import type { WorkflowFailureType } from '../types/workflow-failures.js';
+import {
+  WorkspaceLockHelperUnavailableError,
+  WorkspaceLockLostError,
+  WorkspaceSupersededError,
+} from '../utils/workspace-lock.js';
+import { ExecutionBoundaryError } from './execution-boundary.js';
+import { LockOrderViolationError } from './git-manager.js';
+import { StagedArtifactError } from './staged-artifact.js';
 
 // The provider boundary answers two independent questions and never lets one decide the other:
 //
@@ -222,6 +231,19 @@ function structuredTransportCode(error: unknown): boolean {
  * layer; every flattened failure defers to pi's own helper. Nothing else parses provider text.
  */
 export function isProviderRetryable(error: unknown, contextWindow?: number): boolean {
+  if (error instanceof WorkspaceLockLostError) {
+    return true;
+  }
+  if (
+    error instanceof RunStateError ||
+    error instanceof WorkspaceLockHelperUnavailableError ||
+    error instanceof WorkspaceSupersededError ||
+    error instanceof ExecutionBoundaryError ||
+    error instanceof LockOrderViolationError ||
+    error instanceof StagedArtifactError
+  ) {
+    return false;
+  }
   if (error instanceof PentestError) {
     if (error.code !== undefined) return classifyByErrorCode(error.code, error.retryable).retryable;
     return error.retryable;
@@ -320,10 +342,10 @@ function classifyByErrorCode(
     case ErrorCode.GIT_ROLLBACK_FAILED:
       return { type: 'GitError', retryable: false };
 
-    // Validation errors - retryable (agent may succeed on retry)
+    // Validation errors - respect caller's retryability flag
     case ErrorCode.OUTPUT_VALIDATION_FAILED:
     case ErrorCode.DELIVERABLE_NOT_FOUND:
-      return { type: 'OutputValidationError', retryable: true };
+      return { type: 'OutputValidationError', retryable: retryableFromError };
 
     // Agent execution - use the retryable flag from the error
     case ErrorCode.AGENT_EXECUTION_FAILED:
@@ -369,6 +391,27 @@ function classifyByErrorCode(
  *    through unchanged so an AssistantMessage keeps the fields the classifier reads.
  */
 export function classifyErrorForTemporal(error: unknown): { type: WorkflowFailureType; retryable: boolean } {
+  if (error instanceof RunStateError) {
+    return { type: error.failureType, retryable: false };
+  }
+  if (error instanceof WorkspaceSupersededError) {
+    return { type: 'DurableStateConflictError', retryable: false };
+  }
+  if (error instanceof WorkspaceLockHelperUnavailableError) {
+    return { type: 'ConfigurationError', retryable: false };
+  }
+  if (error instanceof ExecutionBoundaryError) {
+    return { type: 'ConfigurationError', retryable: false };
+  }
+  if (error instanceof LockOrderViolationError) {
+    return { type: 'PermanentError', retryable: false };
+  }
+  if (error instanceof StagedArtifactError) {
+    return { type: 'OutputValidationError', retryable: false };
+  }
+  if (error instanceof WorkspaceLockLostError) {
+    return { type: 'TransientError', retryable: true };
+  }
   // === CODE-BASED CLASSIFICATION (Preferred for internal errors) ===
   if (error instanceof PentestError && error.code !== undefined) {
     return classifyByErrorCode(error.code, error.retryable);

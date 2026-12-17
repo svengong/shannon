@@ -6,8 +6,8 @@
 
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, posix, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { isProviderFailureCategory } from '../../../types/errors.js';
 import type { AgenticSastReduction, CapellaStage, CapellaUsage, SarifRef } from '../types.js';
@@ -69,6 +69,11 @@ export function stableJson(value: unknown): string {
   return `${JSON.stringify(canonicalize(value), null, 2)}\n`;
 }
 
+/** Serialize a compact single-line deterministic JSON string (no 2-space indent bloat for prompts). */
+export function compactStableJson(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
 /** Lowercase SHA-256 over exact bytes. */
 export function sha256Bytes(bytes: string | Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -79,7 +84,64 @@ export function buildFingerprint(parts: Record<string, unknown>): string {
   return sha256Bytes(stableJson(parts));
 }
 
-/** Resolve the immutable repository commit used by all stage fingerprints. */
+const NON_GIT_SKIP_DIRS = new Set([
+  '.git',
+  '.shannon',
+  '.playwright',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  'coverage',
+  '__pycache__',
+]);
+const NON_GIT_MAX_FILE_BYTES = 512 * 1024;
+const NON_GIT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+
+async function computeNonGitRepositoryDigest(realRepoPath: string): Promise<string> {
+  const relFiles: string[] = [];
+
+  async function walk(dir: string, relPrefix: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (NON_GIT_SKIP_DIRS.has(entry.name)) continue;
+        const nextRel = relPrefix ? posix.join(relPrefix, entry.name) : entry.name;
+        await walk(resolve(dir, entry.name), nextRel);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      relFiles.push(relPrefix ? posix.join(relPrefix, entry.name) : entry.name);
+    }
+  }
+
+  await walk(realRepoPath, '');
+  relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const hash = createHash('sha256');
+  hash.update('shannon-non-git-repo-v1\0');
+  let totalReadBytes = 0;
+
+  for (const relPath of relFiles) {
+    const absPath = resolve(realRepoPath, ...relPath.split('/'));
+    const info = await stat(absPath).catch(() => undefined);
+    if (!info || !info.isFile()) continue;
+    hash.update(`${relPath}\0${info.size}\0`);
+    if (info.size <= NON_GIT_MAX_FILE_BYTES && totalReadBytes + info.size <= NON_GIT_MAX_TOTAL_BYTES) {
+      const bytes = await readFile(absPath);
+      totalReadBytes += bytes.byteLength;
+      hash.update(bytes);
+    } else {
+      hash.update(`stat:${Math.trunc(info.mtimeMs)}`);
+    }
+    hash.update('\0');
+  }
+
+  return hash.digest('hex');
+}
+
+/** Resolve the immutable repository commit used by all stage fingerprints, with a deterministic non-Git fallback. */
 export async function repositoryIdentity(repoPath: string): Promise<string> {
   let realRepoPath: string;
   try {
@@ -94,10 +156,17 @@ export async function repositoryIdentity(repoPath: string): Promise<string> {
       maxBuffer: 64 * 1024,
     });
     const commit = stdout.trim().toLowerCase();
-    if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Error('invalid commit');
-    return commit;
+    if (/^[0-9a-f]{40,64}$/.test(commit)) {
+      return commit;
+    }
   } catch {
-    throw new InvalidInputError('Capella requires a repository with a valid HEAD commit', 'REPOSITORY_HEAD');
+    // Directory is not a standalone Git checkout (e.g. XBEN-005-24/app) — fall back to content digest below.
+  }
+
+  try {
+    return await computeNonGitRepositoryDigest(realRepoPath);
+  } catch {
+    throw new InvalidInputError('Capella repository root could not be indexed', 'REPOSITORY_HEAD');
   }
 }
 
@@ -116,6 +185,7 @@ export function buildRunInputFingerprint(input: CapellaStageInput, repoIdentity:
     codePathAvoids: [...input.codePathAvoids].sort(),
     codePathFocus: [...input.codePathFocus].sort(),
     pipelineTestingMode: input.pipelineTestingMode,
+    ...(input.codemapRef !== undefined && { codemapRef: input.codemapRef }),
   });
 }
 

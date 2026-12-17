@@ -6,6 +6,7 @@
  * state. One invocation is one snapshot — callers that want to track progress poll it.
  */
 
+import type { WorkerLiveness } from '../temporal-client.js';
 import type { DerivedPhase } from './derive.js';
 import { derivePipeline, isTerminal, scanElapsedMs } from './derive.js';
 import type { PartialReasonView } from './pipeline.js';
@@ -14,21 +15,35 @@ import {
   safeAgenticSast,
   safeCliIdentifier,
   safePartialReasons,
+  safeOperationKey,
   safeTemporalStatus,
   safeTerminalFailure,
 } from './safe-fields.js';
 
 /** Coarse scan status token, mirroring the human status badge in machine-friendly form. */
-export type ScanStatus = 'running' | 'completed' | 'partial' | 'failed' | 'stopped' | 'cancelled' | 'timed_out';
+export type ScanStatus = 'running' | 'paused' | 'unknown' | 'degraded' | 'completed' | 'partial' | 'failed' | 'stopped' | 'cancelled' | 'timed_out';
 
 export interface StatusJson {
   readonly workspace: string;
   /** Temporal workflow id backing this scan (differs from workspace on a resume). */
   readonly workflowId?: string;
-  /** Coarse outcome: `running` until the scan closes, then its terminal status. */
+  /** Coarse outcome: `running` until the scan closes (or `degraded` if worker is missing), then its terminal status. */
   readonly status: ScanStatus;
   /** Raw Temporal WorkflowExecutionStatusName, for callers that need the source status. */
   readonly temporalStatus: string;
+  /** Worker poller liveness for open workflows when available. */
+  readonly workerStatus?: WorkerLiveness;
+  readonly workerPollerCount?: number;
+  readonly completedAgents: number | null;
+  readonly expectedAgents: number | null;
+  readonly currentPhase: string | null;
+  readonly pendingActivities: readonly {
+    name: string;
+    attempt: number;
+    elapsedMs: number | null;
+  }[];
+  /** Explicit degradation reason when open workflow has no worker polling. */
+  readonly degradedReason?: 'no_worker';
   /** Wall-clock elapsed ms (live for a running scan, final for a closed one), or null when unknown. */
   readonly elapsedMs: number | null;
   readonly startedAt?: string;
@@ -52,7 +67,12 @@ export interface StatusJson {
 
 /** Map the raw Temporal status (and workflow status) onto the coarse machine token. */
 function deriveStatus(input: RenderInput): ScanStatus {
-  if (!isTerminal(input.temporalStatus)) return 'running';
+  if (!isTerminal(input.temporalStatus)) {
+    if (input.temporalStatus === 'PAUSED') return 'paused';
+    if (input.temporalStatus !== 'RUNNING') return 'unknown';
+    return input.workerStatus === 'missing' ? 'degraded' : 'running';
+  }
+  if (input.state?.status === 'failed') return 'failed';
   if (input.state?.status === 'partial') return 'partial';
   if (input.state?.status === 'cancelled') return 'cancelled';
 
@@ -79,11 +99,24 @@ export function toStatusJson(input: RenderInput, now: number): StatusJson {
   const usageAccountingComplete = input.state?.summary?.usageAccountingComplete;
   const failureMessage = safeTerminalFailure(input.failureMessage !== undefined, terminalFailureEvidence(input));
 
+  const isMissingWorker = input.temporalStatus === 'RUNNING' && input.workerStatus === 'missing';
+
   return {
     workspace: safeCliIdentifier(input.workspace),
     ...(input.workflowId !== undefined && { workflowId: safeCliIdentifier(input.workflowId) }),
     status: deriveStatus(input),
     temporalStatus: safeTemporalStatus(input.temporalStatus),
+    ...(input.workerStatus !== undefined && { workerStatus: input.workerStatus }),
+    ...(input.workerPollerCount !== undefined && { workerPollerCount: input.workerPollerCount }),
+    completedAgents: input.state?.completedAgents?.length ?? null,
+    expectedAgents: input.state?.expectedAgents?.length ?? null,
+    currentPhase: input.state?.currentPhase ? safeCliIdentifier(input.state.currentPhase) : null,
+    pendingActivities: input.running.map((row) => ({
+      name: row.kind === 'operation' ? safeOperationKey(row.agent) : safeCliIdentifier(row.agent),
+      attempt: row.attempt,
+      elapsedMs: row.startedAt === undefined ? null : Math.max(0, now - row.startedAt),
+    })),
+    ...(isMissingWorker && { degradedReason: 'no_worker' as const }),
     elapsedMs: elapsedMs ?? null,
     ...(input.startedAt !== undefined && { startedAt: new Date(input.startedAt).toISOString() }),
     ...(input.endedAt !== undefined && { endedAt: new Date(input.endedAt).toISOString() }),

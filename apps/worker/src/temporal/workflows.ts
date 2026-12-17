@@ -15,6 +15,7 @@
  * value), but a raw file read, network call, or `Math.random()` is not.
  */
 
+import type { EntryStage } from '@shannon/contracts';
 import type { ActivityOptions } from '@temporalio/workflow';
 import {
   ActivityCancellationType,
@@ -36,7 +37,11 @@ import {
   researchBudgetFactor,
 } from '../ai/sast/capella/temporal/activity-types.js';
 import { CAPELLA_CHILD_WORKFLOW_OPTIONS, capellaWorkflow } from '../ai/sast/capella/temporal/workflow.js';
-import { CAPELLA_AUDIT_CONCURRENCY, CAPELLA_TRIAGE_CONCURRENCY } from '../ai/sast/capella/types.js';
+import {
+  CAPELLA_AUDIT_CONCURRENCY,
+  CAPELLA_REVIEW_CONCURRENCY,
+  CAPELLA_TRIAGE_CONCURRENCY,
+} from '../ai/sast/capella/types.js';
 import {
   CAPELLA_PROGRESS_STAGES,
   CAPELLA_STAGE_LABELS,
@@ -47,8 +52,21 @@ import type { WorkflowPhase } from '../audit/safe-fields.js';
 import type { AgentName, VulnType } from '../types/agents.js';
 import { ALL_AGENTS } from '../types/agents.js';
 import { ALL_VULN_CLASSES, type VulnClass } from '../types/config.js';
+import {
+  desiredExploitShards,
+  LaneSlotPool,
+  recommendedMinExploitSlots,
+  resolveLaneConcurrencyBudget,
+  shouldCleanLaneWorkspace,
+} from '../types/lane-scheduling.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
-import { DEFAULT_AGENT_TIMEOUT_MS, limitedWorkers, PIPELINE_LANE_COUNT } from '../types/run-limits.js';
+import {
+  CAPELLA_VERDICT_DEFAULT_CONCURRENCY,
+  DEFAULT_AGENT_TIMEOUT_MS,
+  DEFAULT_PRE_RECON_CONCURRENCY,
+  DEFAULT_RECON_CONCURRENCY,
+  limitedWorkers,
+} from '../types/run-limits.js';
 import {
   appendPartialReasons,
   type MiscellaneousOutcome,
@@ -131,6 +149,10 @@ const TESTING_RETRY = {
 function agentActs(startToCloseTimeoutMs: number): ActivityInterfaceFor<typeof activities> {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: startToCloseTimeoutMs,
+    // Bounds "scheduled but nobody is polling": without it a worker that never comes back leaves
+    // the exploit/agent activity parked in Scheduled forever instead of failing into the retry
+    // policy and surfacing a stage failure.
+    scheduleToStartTimeout: '10 minutes',
     heartbeatTimeout: '5 minutes',
     retry: PRODUCTION_RETRY,
     cancellationType: ActivityCancellationType.TRY_CANCEL,
@@ -142,6 +164,7 @@ const DEFAULT_TESTING_AGENT_TIMEOUT_MS = 30 * 60 * 1000;
 function testActs(startToCloseTimeoutMs: number): ActivityInterfaceFor<typeof activities> {
   return proxyActivities<typeof activities>({
     startToCloseTimeout: startToCloseTimeoutMs,
+    scheduleToStartTimeout: '10 minutes',
     heartbeatTimeout: '5 minutes',
     retry: TESTING_RETRY,
     cancellationType: ActivityCancellationType.TRY_CANCEL,
@@ -330,6 +353,16 @@ function reconciliationActs(
   );
 }
 
+function stripModelProviderPrefix(rawModel: string): string {
+  const trimmed = rawModel.trim();
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx <= 0) return trimmed;
+  const prefix = trimmed.slice(0, colonIdx);
+  const rest = trimmed.slice(colonIdx + 1).trim();
+  if (!rest || prefix.includes('/')) return trimmed;
+  return /^[a-z0-9][a-z0-9._-]*$/i.test(prefix) ? rest : trimmed;
+}
+
 function capellaMetrics(result: CapellaRunResult, model: string): OperationalMetrics {
   return {
     durationMs: result.durationMs,
@@ -339,7 +372,7 @@ function capellaMetrics(result: CapellaRunResult, model: string): OperationalMet
     cacheWriteTokens: result.usage.cacheWriteTokens,
     costUsd: result.usage.costUsd,
     numTurns: result.usage.turns,
-    model,
+    model: stripModelProviderPrefix(model),
     usageComplete: result.usageComplete,
   };
 }
@@ -349,7 +382,8 @@ function capellaMetrics(result: CapellaRunResult, model: string): OperationalMet
  * stays zero rather than being invented here; the stage's real wall-clock is carried separately
  * by `operationalStages` and is what terminal accounting reads.
  */
-function stageMetrics(metrics: StageMetrics): OperationalMetrics {
+function stageMetrics(metrics: StageMetrics, model?: string): OperationalMetrics {
+  const normalizedModel = model ? stripModelProviderPrefix(model) : '';
   return {
     durationMs: 0,
     inputTokens: metrics.inputTokens,
@@ -358,6 +392,7 @@ function stageMetrics(metrics: StageMetrics): OperationalMetrics {
     cacheWriteTokens: 0,
     costUsd: metrics.costUsd,
     numTurns: metrics.modelCalls,
+    ...(normalizedModel !== '' && { model: normalizedModel }),
     usageComplete: true,
   };
 }
@@ -472,6 +507,13 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     recordCapellaStage(progress);
   });
 
+  const effectiveLaneBudget = input.maxConcurrency ?? input.maxLanes;
+  const laneBudget = resolveLaneConcurrencyBudget({
+    ...(effectiveLaneBudget !== undefined && { maxConcurrency: effectiveLaneBudget }),
+    ...(input.laneInstances !== undefined && { laneInstances: input.laneInstances }),
+  });
+  const laneSlotPool = new LaneSlotPool(laneBudget.globalLimit);
+
   const activityInput: ActivityInput = {
     webUrl: input.webUrl,
     repoPath: input.repoPath,
@@ -481,12 +523,18 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     analysisClasses: [...ALL_VULN_CLASSES],
     stateContext,
     customerOutputRoute: input.customerOutputPath === undefined ? 'workspace' : 'mounted',
+    ...(laneBudget.sharded && { sharded: true }),
     ...(input.configPath !== undefined && { configPath: input.configPath }),
     ...(input.pipelineTestingMode !== undefined && { pipelineTestingMode: input.pipelineTestingMode }),
     ...(input.configYAML !== undefined && { configYAML: input.configYAML }),
     ...(input.deliverablesSubdir !== undefined && { deliverablesSubdir: input.deliverablesSubdir }),
     ...(input.auditDir !== undefined && { auditDir: input.auditDir }),
     ...(input.promptDir !== undefined && { promptDir: input.promptDir }),
+    ...(input.globalLlmConcurrency !== undefined && { globalLlmConcurrency: input.globalLlmConcurrency }),
+    preReconConcurrency: input.preReconConcurrency ?? limitedWorkers(DEFAULT_PRE_RECON_CONCURRENCY, input.maxConcurrency),
+    reconConcurrency: input.reconConcurrency ?? limitedWorkers(DEFAULT_RECON_CONCURRENCY, input.maxConcurrency),
+    ...(input.targetIdsByClass !== undefined && { targetIdsByClass: input.targetIdsByClass }),
+    ...(input.mergeStrategy !== undefined && { mergeStrategy: input.mergeStrategy }),
   };
 
   let resumeState: ResumeState | null = null;
@@ -502,6 +550,10 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
   // does not wait for the child, so the child can still return while the terminal activity
   // yields; from that point the recorded state is final and no continuation may rewrite it.
   let capellaTerminallyProjected = false;
+  // Tracks any non-cancellation failure in the `miscellaneous` lane (both during and after
+  // reconciliation) so cleanup decisions see the complete class failure state, not only fixed
+  // classes and failed reconciliations.
+  let miscellaneousFailed = false;
 
   function applyDurableSummary(summary: DurableStateSummary): void {
     state.expectedAgents = [...summary.expectedAgents];
@@ -525,8 +577,17 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     if (!state.skippedAgents.includes(agentName)) state.skippedAgents.push(agentName);
   }
 
+  async function persistSkipped(agentName: AgentName): Promise<void> {
+    markSkipped(agentName);
+    await deterministicActs.recordSkippedAgent(activityInput, agentName);
+  }
+
   function shouldSkip(agentName: AgentName): boolean {
     return resumeState?.completedAgents.includes(agentName) ?? false;
+  }
+
+  function wasSkippedPreviously(agentName: AgentName): boolean {
+    return resumeState?.skippedAgents?.includes(agentName) ?? false;
   }
 
   // Bounded so a pathological run cannot grow workflow state, and workflow history, without
@@ -620,7 +681,10 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     stage: 'enrich' | 'form',
     metrics: StageMetrics,
   ): void {
-    state.operationalMetrics[`reconciliation:${vulnerabilityClass}:${stage}`] = stageMetrics(metrics);
+    const inferredModel =
+      Object.values(state.agentMetrics).find((m) => typeof m.model === 'string' && m.model.trim() !== '')?.model ??
+      input.agenticSast?.modelSpec;
+    state.operationalMetrics[`reconciliation:${vulnerabilityClass}:${stage}`] = stageMetrics(metrics, inferredModel);
   }
 
   async function runSequentialPhase(
@@ -657,9 +721,10 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
         includeSastProvenance: sarif !== undefined,
       });
       if (prepared.outcome === 'already_published') {
-        // A prior run paid for this publication; its model spend is absent from this
-        // run's metrics, so the cost total is surfaced as incomplete rather than invented.
-        operationalSpendMissing = true;
+        if (prepared.priorSpendRecorded !== true) {
+          // Only flag missing spend when prior operational spend wasn't recorded for this class.
+          operationalSpendMissing = true;
+        }
         return;
       }
 
@@ -784,7 +849,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       if (shouldSkip(vulnAgentName)) {
         markCompleted(vulnAgentName);
       } else {
-        vulnMetrics = await runVulnAgent();
+        vulnMetrics = await laneSlotPool.withSlots(1, 1, () => runVulnAgent());
         state.agentMetrics[vulnAgentName] = vulnMetrics;
         markCompleted(vulnAgentName);
         if (input.checkpointsEnabled)
@@ -797,20 +862,25 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       if (settled.outcome === 'cancelled') throw settled.error;
 
       reconciliationStarted = true;
-      await reconcileClass(vulnType, settled.sarif);
+      await laneSlotPool.withSlots(1, 1, () => reconcileClass(vulnType, settled.sarif));
       reconciliationCompleted = true;
       const decision = await deterministicActs.checkExploitationQueue(activityInput, vulnType);
       let exploitMetrics: AgentMetrics | null = null;
       if (exploit && shouldSkip(exploitAgentName)) {
         markCompleted(exploitAgentName);
+      } else if (exploit && wasSkippedPreviously(exploitAgentName) && !decision.shouldExploit) {
+        markSkipped(exploitAgentName);
       } else if (exploit && decision.shouldExploit) {
-        exploitMetrics = await runExploitAgent();
+        exploitMetrics = await laneSlotPool.withSlots(1, 1, () => runExploitAgent());
+        if (exploitMetrics.skipped && exploitMetrics.costUsd === null) {
+          operationalSpendMissing = true;
+        }
         state.agentMetrics[exploitAgentName] = exploitMetrics;
         markCompleted(exploitAgentName);
         if (input.checkpointsEnabled)
           await deterministicActs.saveCheckpoint(activityInput, exploitAgentName, 'exploitation', state);
       } else if (exploit) {
-        markSkipped(exploitAgentName);
+        await persistSkipped(exploitAgentName);
         if (input.checkpointsEnabled)
           await deterministicActs.saveCheckpoint(activityInput, exploitAgentName, 'exploitation', state);
       }
@@ -842,33 +912,39 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     }
   }
 
-  /**
-   * Run `thunks` with at most `limit` in flight, starting them in order and collecting every
-   * settlement instead of failing fast, so one lane's rejection never cancels the lanes still
-   * running alongside it. Results keep the order of `thunks`.
-   */
-  async function runWithConcurrencyLimit<T>(
-    thunks: ReadonlyArray<() => Promise<T>>,
-    limit: number,
-  ): Promise<PromiseSettledResult<T>[]> {
-    const results: PromiseSettledResult<T>[] = new Array(thunks.length);
-    const inFlight = new Set<Promise<void>>();
-    for (const [index, thunk] of thunks.entries()) {
-      const slot = thunk()
-        .then(
-          (value) => {
-            results[index] = { status: 'fulfilled', value };
-          },
-          (reason: unknown) => {
-            results[index] = { status: 'rejected', reason };
-          },
-        )
-        .finally(() => inFlight.delete(slot));
-      inFlight.add(slot);
-      if (inFlight.size >= limit) await Promise.race(inFlight);
+  /** Sum lane-instance metrics into the class-level record (instance count kept in numTurns' place). */
+  function aggregateLaneInstanceMetrics(metrics: readonly AgentMetrics[]): AgentMetrics {
+    const recorded = metrics.filter((m) => !m.skipped);
+    const firstCheckpoint = metrics.find((m) => m.checkpoint !== undefined)?.checkpoint;
+    if (metrics.length > 0 && recorded.length === 0) {
+      return {
+        durationMs: metrics.reduce((sum, m) => sum + m.durationMs, 0),
+        inputTokens: null,
+        outputTokens: null,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        costUsd: null,
+        numTurns: null,
+        skipped: true,
+        ...(firstCheckpoint !== undefined && { checkpoint: firstCheckpoint }),
+      };
     }
-    await Promise.allSettled(inFlight);
-    return results;
+    return {
+      durationMs: recorded.reduce((sum, m) => sum + m.durationMs, 0),
+      inputTokens: sumOrNull(recorded.map((m) => m.inputTokens)),
+      outputTokens: sumOrNull(recorded.map((m) => m.outputTokens)),
+      cacheReadTokens: sumOrNull(recorded.map((m) => m.cacheReadTokens)),
+      cacheWriteTokens: sumOrNull(recorded.map((m) => m.cacheWriteTokens)),
+      costUsd: sumOrNull(recorded.map((m) => m.costUsd)),
+      numTurns: sumOrNull(recorded.map((m) => m.numTurns)),
+      ...(recorded.some((m) => m.model !== undefined) && { model: recorded.find((m) => m.model !== undefined)?.model }),
+      ...(firstCheckpoint !== undefined && { checkpoint: firstCheckpoint }),
+    };
+  }
+
+  function sumOrNull(values: readonly (number | null)[]): number | null {
+    if (values.some((value) => value === null)) return null;
+    return values.reduce((sum: number, value) => sum + (value ?? 0), 0);
   }
 
   function aggregatePipelineResults(results: PromiseSettledResult<VulnExploitPipelineResult>[]): void {
@@ -942,7 +1018,9 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
    * returning, so a caller reads the settled SARIF (`undefined` on anything but success) without
    * needing its own failure-handling path.
    */
-  async function runCapella(): Promise<SarifRef | undefined> {
+  async function runCapella(
+    codemapRef?: { readonly dirPath: string; readonly manifestSha256: string },
+  ): Promise<SarifRef | undefined> {
     if (input.agenticSast === undefined) {
       state.agenticSast = { status: 'disabled' };
       return input.sastSarif;
@@ -962,10 +1040,27 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       capellaFormatVersion: input.agenticSast.capellaFormatVersion,
       promptSetVersion: input.agenticSast.promptSetVersion,
       pipelineTestingMode: input.pipelineTestingMode ?? false,
-      ...(input.maxConcurrency !== undefined && {
-        triageWorkers: limitedWorkers(CAPELLA_TRIAGE_CONCURRENCY, input.maxConcurrency),
-        auditWorkers: limitedWorkers(CAPELLA_AUDIT_CONCURRENCY, input.maxConcurrency),
-      }),
+      ...(codemapRef !== undefined && { codemapRef }),
+      ...(input.globalLlmConcurrency !== undefined && { globalLlmConcurrency: input.globalLlmConcurrency }),
+      ...(input.capellaTriageWorkers !== undefined
+        ? { triageWorkers: input.capellaTriageWorkers }
+        : input.maxConcurrency !== undefined
+          ? { triageWorkers: limitedWorkers(CAPELLA_TRIAGE_CONCURRENCY, input.maxConcurrency) }
+          : {}),
+      ...(input.capellaAuditWorkers !== undefined
+        ? { auditWorkers: input.capellaAuditWorkers }
+        : input.maxConcurrency !== undefined
+          ? { auditWorkers: limitedWorkers(CAPELLA_AUDIT_CONCURRENCY, input.maxConcurrency) }
+          : {}),
+      // Verdict shard widths are ALWAYS set so the shard plan rides the stage fingerprint cleanly
+      // and a changed grouping never adopts stale checkpoints.
+      reviewWorkers: input.capellaReviewWorkers ?? limitedWorkers(CAPELLA_REVIEW_CONCURRENCY, input.maxConcurrency),
+      criticWorkers:
+        input.capellaCriticWorkers ?? limitedWorkers(CAPELLA_VERDICT_DEFAULT_CONCURRENCY, input.maxConcurrency),
+      confirmWorkers:
+        input.capellaConfirmWorkers ?? limitedWorkers(CAPELLA_VERDICT_DEFAULT_CONCURRENCY, input.maxConcurrency),
+      calibrateWorkers:
+        input.capellaCalibrateWorkers ?? limitedWorkers(CAPELLA_VERDICT_DEFAULT_CONCURRENCY, input.maxConcurrency),
     };
     const researchFactor = researchBudgetFactor(capellaInput.auditWorkers ?? CAPELLA_AUDIT_CONCURRENCY);
 
@@ -1049,9 +1144,11 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
    * join it later must never observe a background rejection, so a non-cancellation failure
    * resolves as the shared no-SARIF outcome and only cancellation is carried through.
    */
-  async function settleCapella(): Promise<CapellaSettlement> {
+  async function settleCapella(
+    codemapRef?: { readonly dirPath: string; readonly manifestSha256: string },
+  ): Promise<CapellaSettlement> {
     try {
-      const sarif = await runCapella();
+      const sarif = await runCapella(codemapRef);
       if (sarif === undefined) return { outcome: 'settled' };
       return { outcome: 'settled', sarif };
     } catch (error) {
@@ -1110,7 +1207,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
    * Its outcome is durably recorded (not just success/failure) so a resumed run knows whether
    * the class was ever admitted for exploitation, rather than re-deciding admission from scratch.
    */
-  async function runMiscellaneousPipeline(effectiveSarif: SarifRef): Promise<void> {
+  async function runMiscellaneousPipeline(effectiveSarif: SarifRef | undefined): Promise<void> {
     // This lane records no operational stage of its own. It is a span around work that
     // already reports itself -- `reconcileClass('miscellaneous')` and the miscellaneous
     // exploit agent -- so a row here would count both a second time.
@@ -1124,8 +1221,10 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     }
     let reconciliationCompleted = false;
     try {
-      await seedMiscellaneousActs.seedEmptyProducerQueue({ sessionId });
-      await reconcileClass('miscellaneous', effectiveSarif);
+      if (effectiveSarif !== undefined) {
+        await seedMiscellaneousActs.seedEmptyProducerQueue({ sessionId });
+        await laneSlotPool.withSlots(1, 1, () => reconcileClass('miscellaneous', effectiveSarif));
+      }
       reconciliationCompleted = true;
       const decision = await deterministicActs.checkExploitationQueue(activityInput, 'miscellaneous' as VulnType);
       let outcome: MiscellaneousOutcome;
@@ -1136,15 +1235,25 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       } else {
         const admitted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'expected');
         applyDurableSummary(admitted);
-        if (!shouldSkip('miscellaneous-exploit'))
-          state.agentMetrics['miscellaneous-exploit'] = await a.runMiscellaneousExploitAgent(activityInput);
-        markCompleted('miscellaneous-exploit');
+        if (!shouldSkip('miscellaneous-exploit')) {
+          const miscMetrics = await laneSlotPool.withSlots(1, 1, () =>
+            a.runMiscellaneousExploitAgent(activityInput),
+          );
+          if (miscMetrics.skipped && miscMetrics.costUsd === null) {
+            operationalSpendMissing = true;
+          }
+          state.agentMetrics['miscellaneous-exploit'] = miscMetrics;
+        }
         outcome = 'completed';
       }
       const persisted = await deterministicActs.persistMiscellaneousOutcome(activityInput, outcome);
       applyDurableSummary(persisted);
+      if (outcome === 'completed') {
+        markCompleted('miscellaneous-exploit');
+      }
     } catch (error) {
       if (hasCancellationInCauseChain(error)) throw error;
+      miscellaneousFailed = true;
       const message = reconciliationCompleted ? MISCELLANEOUS_PIPELINE_FAILURE : CLASS_RECONCILIATION_FAILURE;
       if (!reconciliationCompleted) {
         state.failedReconciliations.push({ vulnerabilityClass: 'miscellaneous', error: message });
@@ -1167,7 +1276,15 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
   async function runMiscellaneousExploitLane(capella: Promise<CapellaSettlement>): Promise<void> {
     const settled = await capella;
     if (settled.outcome === 'cancelled') throw settled.error;
-    if (settled.sarif !== undefined) await runMiscellaneousPipeline(settled.sarif);
+    if (settled.sarif !== undefined) {
+      await runMiscellaneousPipeline(settled.sarif);
+      return;
+    }
+    if (miscellaneousOutcome === 'expected') {
+      await runMiscellaneousPipeline(undefined);
+    } else if (miscellaneousOutcome === 'completed') {
+      markCompleted('miscellaneous-exploit');
+    }
   }
 
   function recordAssemblyOmissions(failedClasses: readonly ReconciliationClass[]): void {
@@ -1201,6 +1318,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       const renumberFailed: ReconciliationClass[] = [];
       if (exploit) {
         for (const vulnerabilityClass of state.participatingClasses) {
+          if (!state.completedAgents.includes(`${vulnerabilityClass}-exploit`)) continue;
           const key = `report:renumber:${vulnerabilityClass}`;
           try {
             await runOperation(key, `Renumber ${vulnerabilityClass}`, () =>
@@ -1334,31 +1452,45 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       resumeState = await deterministicActs.loadResumeState(input.resumeFromWorkspace, input.webUrl, input.repoPath, {
         ...(input.deliverablesSubdir !== undefined && { deliverablesSubdir: input.deliverablesSubdir }),
         expectedExploit: exploit,
+        workflowId: activityInput.workflowId,
       });
       state.expectedAgents = [...resumeState.expectedAgents];
       state.participatingClasses = [...resumeState.participatingClasses];
       if (resumeState.miscellaneousOutcome !== undefined) miscellaneousOutcome = resumeState.miscellaneousOutcome;
-      if (resumeState.reportProgress !== undefined) {
-        state.reportProgress = resumeState.reportProgress;
-        // Durable reasons are restored, never reconstructed from session status or errors.
-        adoptDurableReasons(resumeState.reportProgress.partial_reasons);
-      }
 
       const expectedAgentNames = resumeState.expectedAgents.filter(isAgentName);
       const incompleteAgents = expectedAgentNames.filter(
         (agentName) => !resumeState?.completedAgents.includes(agentName),
       );
-      await deterministicActs.restoreGitCheckpoint(
+      const restoredState = await deterministicActs.restoreWorkspaceCheckpoint(
         input.repoPath,
         resumeState.checkpointHash,
         incompleteAgents,
         input.deliverablesSubdir,
         {
+          workspaceName: input.resumeFromWorkspace,
+          expectedUrl: input.webUrl,
+          workflowId: activityInput.workflowId,
+          expectedExploit: exploit,
           expectedAgents: expectedAgentNames,
           participatingClasses: resumeState.participatingClasses,
           ...(resumeState.reportProgress !== undefined && { reportProgress: resumeState.reportProgress }),
         },
       );
+      if (restoredState !== undefined) {
+        resumeState = restoredState;
+        state.expectedAgents = [...resumeState.expectedAgents];
+        state.participatingClasses = [...resumeState.participatingClasses];
+        if (resumeState.miscellaneousOutcome !== undefined) miscellaneousOutcome = resumeState.miscellaneousOutcome;
+      }
+      partialReasons = [];
+      state.partialReasons = [];
+      if (resumeState.reportProgress !== undefined) {
+        state.reportProgress = resumeState.reportProgress;
+        adoptDurableReasons(resumeState.reportProgress.partial_reasons);
+      } else {
+        delete state.reportProgress;
+      }
       await deterministicActs.recordResumeAttempt(
         activityInput,
         resumeState.checkpointHash,
@@ -1368,70 +1500,321 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       for (const agentName of resumeState.completedAgents) {
         if (isAgentName(agentName)) markCompleted(agentName);
       }
+      for (const agentName of resumeState.skippedAgents ?? []) {
+        if (isAgentName(agentName)) markSkipped(agentName);
+      }
       resumeInProgress = false;
     }
 
-    state.currentPhase = 'preflight';
-    state.currentAgent = null;
-    await runOperation('preflight', 'Preflight', () => preflightActs.runPreflightValidation(activityInput));
-    if (!authOnly) {
-      const startedAt = startOperation('cyber-access', 'Cyber access verification');
-      try {
-        const verification = await preflightActs.runCyberAccessVerification(activityInput);
-        if (verification.gated) {
-          completeOperation('cyber-access', 'Cyber access verification', startedAt);
-        } else {
-          delete state.operationalStages['cyber-access'];
+    const shouldSkipPreflight =
+      input.skipPreflight === true || input.entryStage === 'L2' || input.entryStage === 'L4';
+
+    if (!shouldSkipPreflight) {
+      state.currentPhase = 'preflight';
+      state.currentAgent = null;
+      await runOperation('preflight', 'Preflight', () => preflightActs.runPreflightValidation(activityInput));
+      if (!authOnly) {
+        const startedAt = startOperation('cyber-access', 'Cyber access verification');
+        try {
+          const verification = await preflightActs.runCyberAccessVerification(activityInput);
+          if (verification.gated) {
+            completeOperation('cyber-access', 'Cyber access verification', startedAt);
+          } else {
+            delete state.operationalStages['cyber-access'];
+          }
+        } catch (error) {
+          failOperation('cyber-access', 'Cyber access verification', startedAt);
+          throw error;
         }
-      } catch (error) {
-        failOperation('cyber-access', 'Cyber access verification', startedAt);
-        throw error;
       }
-    }
 
-    if (validateModel) {
-      state.status = 'completed';
-      state.currentPhase = null;
-      state.summary = computeSummary(state, usageAccountingComplete());
-      await deterministicActs.logWorkflowComplete(activityInput, toWorkflowSummary(state, 'completed'));
-      return state;
-    }
-
-    await preflightActs.syncPlaywrightStealthConfig(activityInput);
-
-    state.currentPhase = 'auth-validation';
-    state.currentAgent = 'validate-authentication';
-    const authMetrics = await authValidationActs.runAuthenticationValidation(activityInput);
-    if (authMetrics !== null) state.agentMetrics['validate-authentication'] = authMetrics;
-    state.currentAgent = null;
-
-    // Auth-only runs stop here; a null result means no authentication block, which is a misconfig.
-    if (authOnly) {
-      if (authMetrics === null) {
-        throw ApplicationFailure.nonRetryable(
-          'An auth-validation run needs an authentication block in the config. Add one, or drop --validate-auth.',
-          failureType('ConfigurationError'),
-        );
+      if (validateModel) {
+        state.status = 'completed';
+        state.currentPhase = null;
+        state.summary = computeSummary(state, usageAccountingComplete());
+        await deterministicActs.logWorkflowComplete(activityInput, toWorkflowSummary(state, 'completed'));
+        return state;
       }
-      state.status = 'completed';
-      state.currentPhase = null;
-      state.summary = computeSummary(state, usageAccountingComplete());
-      await deterministicActs.logWorkflowComplete(activityInput, toWorkflowSummary(state, 'completed'));
-      return state;
+
+      await preflightActs.syncPlaywrightStealthConfig(activityInput);
+
+      state.currentPhase = 'auth-validation';
+      state.currentAgent = 'validate-authentication';
+      const authMetrics = await authValidationActs.runAuthenticationValidation(activityInput);
+      if (authMetrics !== null) state.agentMetrics['validate-authentication'] = authMetrics;
+      state.currentAgent = null;
+
+      // Auth-only runs stop here; a null result means no authentication block, which is a misconfig.
+      if (authOnly) {
+        if (authMetrics === null) {
+          throw ApplicationFailure.nonRetryable(
+            'An auth-validation run needs an authentication block in the config. Add one, or drop --validate-auth.',
+            failureType('ConfigurationError'),
+          );
+        }
+        state.status = 'completed';
+        state.currentPhase = null;
+        state.summary = computeSummary(state, usageAccountingComplete());
+        await deterministicActs.logWorkflowComplete(activityInput, toWorkflowSummary(state, 'completed'));
+        return state;
+      }
     }
 
     await deterministicActs.initDeliverableGit(activityInput);
     await deterministicActs.syncCodePathDenyRules(activityInput);
 
-    const allExpectedDone = state.expectedAgents.every((agentName) => state.completedAgents.includes(agentName));
+    const allExpectedDone = state.expectedAgents.every(
+      (agentName) => state.completedAgents.includes(agentName) || state.skippedAgents.includes(agentName),
+    );
     // Resumes that retry a failed class reopen the report in loadResumeState, so an authored report
     // here means only reporting remains.
     const reportAlreadyAuthored = reportIsAuthored(resumeState?.reportProgress?.stage);
-    if (!allExpectedDone && !reportAlreadyAuthored) {
+    const EXPLOIT_AGENT_BY_CLASS: Readonly<
+      Record<
+        ReconciliationClass,
+        'injection-exploit' | 'xss-exploit' | 'auth-exploit' | 'ssrf-exploit' | 'authz-exploit' | 'miscellaneous-exploit'
+      >
+    > = {
+      injection: 'injection-exploit',
+      xss: 'xss-exploit',
+      auth: 'auth-exploit',
+      ssrf: 'ssrf-exploit',
+      authz: 'authz-exploit',
+      miscellaneous: 'miscellaneous-exploit',
+    };
+
+    const STAGE_INDEX: Readonly<Record<EntryStage, number>> = {
+      L0: 0,
+      L1: 1,
+      L2: 2,
+      L3: 3,
+      L4: 4,
+    };
+    const entryStage: EntryStage = input.entryStage ?? 'L0';
+    const stopAfterStage: EntryStage =
+      input.stopAfterStage ?? (input.triggerL4After === false ? 'L3' : 'L4');
+    const entryIdx = STAGE_INDEX[entryStage];
+    const stopIdx = STAGE_INDEX[stopAfterStage];
+    const hasSubsetSelection =
+      (input.l0Subtasks !== undefined && input.l0Subtasks.length > 0) ||
+      (input.targetClasses !== undefined && input.targetClasses.length > 0) ||
+      (input.targetIdsByClass !== undefined && Object.keys(input.targetIdsByClass).length > 0);
+    // Unrestricted L0 -> L4 runs (including zero_llm_e2e global verification) follow the classic
+    // production orchestration below so end-to-end barrier/sharding/Sast overlap is verified verbatim.
+    const isTargetedRange =
+      hasSubsetSelection || entryStage !== 'L0' || stopAfterStage !== 'L4';
+
+    if (isTargetedRange) {
+      let l1Sarif: SarifRef | undefined;
+
+      // L0: Context & Recon (selective pre-recon / recon)
+      if (entryIdx <= 0 && stopIdx >= 0) {
+        const sub = input.l0Subtasks;
+        const runPreRecon = sub === undefined || sub.length === 0 || sub.includes('pre-recon');
+        const runRecon = sub === undefined || sub.length === 0 || sub.includes('recon');
+        if (runPreRecon) {
+          await runSequentialPhase('pre-recon', 'pre-recon', a.runPreReconAgent);
+        }
+        if (runRecon) {
+          await runSequentialPhase('recon', 'recon', a.runReconAgent);
+        }
+      }
+
+      // L1: Discovery (selective vuln-analysis classes + optional Capella SAST)
+      if (entryIdx <= 1 && stopIdx >= 1) {
+        const shouldRunCapella =
+          input.includeCapella === true || (input.includeCapella !== false && input.agenticSast !== undefined);
+        let l1CapellaPromise: Promise<CapellaSettlement> | null = null;
+        if (shouldRunCapella) {
+          let stage0CodemapRef: { readonly dirPath: string; readonly manifestSha256: string } | undefined;
+          try {
+            const ref = await deterministicActs.buildStaticCodemap(activityInput);
+            stage0CodemapRef = { dirPath: ref.dirPath, manifestSha256: ref.manifestSha256 };
+          } catch {
+            log.warn('Stage-0 static codemap failed on targeted L1 path, continuing without codemapRef');
+          }
+          l1CapellaPromise = settleCapella(stage0CodemapRef);
+          capellaSettlement = l1CapellaPromise;
+          if (input.maxConcurrency !== undefined) {
+            const settled = await l1CapellaPromise;
+            if (settled.outcome === 'cancelled') throw settled.error;
+            l1Sarif = settled.sarif;
+          }
+        }
+
+        const fixedSet =
+          input.targetClasses && input.targetClasses.length > 0
+            ? new Set(input.targetClasses)
+            : new Set<ReconciliationClass>(ALL_VULN_CLASSES);
+        const l1Configs = buildPipelineConfigs().filter((cfg) => fixedSet.has(cfg.vulnType));
+
+        if (l1Configs.length > 0) {
+          state.currentPhase = 'vulnerability-exploitation';
+          state.currentAgent = 'targeted-l1';
+          await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'start');
+          const l1Results = await Promise.allSettled(
+            l1Configs.map(async (cfg) => {
+              const vulnAgentName = `${cfg.vulnType}-vuln` as AgentName;
+              if (shouldSkip(vulnAgentName)) {
+                log.info(`Skipping ${vulnAgentName} on targeted L1 resume (already complete)`);
+                markCompleted(vulnAgentName);
+                return cfg.vulnType;
+              }
+              const metrics = await laneSlotPool.withSlots(1, 1, () => cfg.runVuln());
+              state.agentMetrics[vulnAgentName] = metrics;
+              markCompleted(vulnAgentName);
+              return cfg.vulnType;
+            }),
+          );
+          const l1Rej = l1Results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+          if (l1Rej) throw l1Rej.reason;
+          await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'complete');
+        }
+
+        if (l1CapellaPromise !== null) {
+          const settled = await l1CapellaPromise;
+          if (settled.outcome === 'cancelled') throw settled.error;
+          l1Sarif = settled.sarif;
+        }
+      }
+
+      // L2: Reconciliation & Risk Queue materialization (single-class or full-class)
+      let executedL2Classes: readonly ReconciliationClass[] | undefined;
+      if (entryIdx <= 2 && stopIdx >= 2) {
+        const effectiveSarif =
+          input.useCapellaSarif === false ? input.sastSarif : (l1Sarif ?? input.existingCapellaSarif ?? input.sastSarif);
+        const l2Classes: readonly ReconciliationClass[] =
+          input.targetClasses && input.targetClasses.length > 0
+            ? input.targetClasses
+            : input.targetIdsByClass !== undefined && Object.keys(input.targetIdsByClass).length > 0
+              ? (Object.keys(input.targetIdsByClass) as ReconciliationClass[])
+              : effectiveSarif !== undefined
+                ? [...ALL_VULN_CLASSES, 'miscellaneous']
+                : [...ALL_VULN_CLASSES];
+
+        state.currentPhase = 'vulnerability-exploitation';
+        state.currentAgent = 'targeted-l2';
+        await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'start');
+        const l2Results = await Promise.allSettled(
+          l2Classes.map(async (vulnClass) => {
+            if (vulnClass === 'miscellaneous') {
+              if (effectiveSarif === undefined) return;
+              await seedMiscellaneousActs.seedEmptyProducerQueue({ sessionId });
+              await laneSlotPool.withSlots(1, 1, () => reconcileClass('miscellaneous', effectiveSarif));
+              await deterministicActs.checkExploitationQueue(activityInput, 'miscellaneous' as VulnType);
+              return;
+            }
+            await laneSlotPool.withSlots(1, 1, () => reconcileClass(vulnClass, effectiveSarif));
+            await deterministicActs.checkExploitationQueue(activityInput, vulnClass as VulnType);
+          }),
+        );
+        const l2Rej = l2Results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (l2Rej) throw l2Rej.reason;
+        executedL2Classes = l2Classes;
+        await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'complete');
+      }
+
+      // L3: Active Exploit Verification (class and/or Risk ID subset)
+      if (entryIdx <= 3 && stopIdx >= 3) {
+        state.currentPhase = 'vulnerability-exploitation';
+        state.currentAgent = 'targeted-l3';
+        await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'start');
+
+        const l2RanInWorkflow = executedL2Classes !== undefined;
+        const explicitIdClasses =
+          input.targetIdsByClass !== undefined ? (Object.keys(input.targetIdsByClass) as ReconciliationClass[]) : [];
+        const directL3Classes = Array.from(
+          new Set<ReconciliationClass>([...(input.targetClasses ?? []), ...explicitIdClasses]),
+        );
+
+        const requestedClasses: ReconciliationClass[] = l2RanInWorkflow
+          ? [...executedL2Classes!]
+          : directL3Classes.length > 0
+            ? directL3Classes
+            : [...state.participatingClasses];
+
+        // When L2 already reconciled & freshly renumbered a sliced queue, L3 must not re-filter by pre-L2 IDs.
+        const { targetIdsByClass: _omittedTargetIds, ...activityInputWithoutTargetIds } = activityInput;
+        const l3ActivityInput: ActivityInput = l2RanInWorkflow
+          ? activityInputWithoutTargetIds
+          : activityInput;
+
+        const targetedResults = await Promise.allSettled(
+          requestedClasses.map(async (vulnClass) => {
+            const exploitAgentName = EXPLOIT_AGENT_BY_CLASS[vulnClass];
+            const explicitIds = l2RanInWorkflow ? undefined : input.targetIdsByClass?.[vulnClass];
+            let requestedCount = explicitIds?.length ?? 0;
+            if (requestedCount === 0) {
+              const decision = await deterministicActs.checkExploitationQueue(l3ActivityInput, vulnClass as VulnType);
+              if (!decision.shouldExploit) {
+                if (!state.expectedAgents.includes(exploitAgentName)) state.expectedAgents.push(exploitAgentName);
+                await persistSkipped(exploitAgentName);
+                return;
+              }
+              requestedCount = Math.max(1, decision.vulnerabilityCount);
+            }
+            const desired = desiredExploitShards(laneBudget.perCategoryLimit, Math.max(1, requestedCount));
+            const metrics = await laneSlotPool.withSlots(1, desired, async (granted) => {
+              const opKey = `exploit-lane:${vulnClass}`;
+              const opLabel = `Exploit ${vulnClass}`;
+              const startedAt = startOperation(opKey, opLabel);
+              try {
+                const shardMetrics = await a.runExploitLaneInstances(
+                  l3ActivityInput,
+                  exploitAgentName,
+                  vulnClass,
+                  granted,
+                );
+                completeOperation(opKey, opLabel, startedAt);
+                return aggregateLaneInstanceMetrics(shardMetrics);
+              } catch (error) {
+                failOperation(opKey, opLabel, startedAt);
+                throw error;
+              }
+            });
+            if (!state.participatingClasses.includes(vulnClass)) {
+              state.participatingClasses.push(vulnClass);
+            }
+            if (!state.expectedAgents.includes(exploitAgentName)) {
+              state.expectedAgents.push(exploitAgentName);
+            }
+            state.agentMetrics[exploitAgentName] = metrics;
+            markCompleted(exploitAgentName);
+            if (vulnClass === 'miscellaneous') {
+              const persisted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'completed');
+              applyDurableSummary(persisted);
+            }
+          }),
+        );
+        const firstRejected = targetedResults.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (firstRejected) throw firstRejected.reason;
+        if (laneBudget.sharded || resumeState?.lanePrivateExists === true) {
+          await deterministicActs.cleanupLaneWorkspace(activityInput);
+        }
+        await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'complete');
+      }
+
+      // Seed prior completed exploit collectors so direct L4 re-synthesizes every existing class cleanly
+      if (stopIdx >= 4 && input.triggerL4After !== false && input.existingExploitClasses) {
+        for (const cls of input.existingExploitClasses) {
+          const agentName = EXPLOIT_AGENT_BY_CLASS[cls];
+          if (!state.participatingClasses.includes(cls)) state.participatingClasses.push(cls);
+          if (!state.expectedAgents.includes(agentName)) state.expectedAgents.push(agentName);
+          markCompleted(agentName);
+        }
+      }
+    } else if (!allExpectedDone && !reportAlreadyAuthored) {
       // Agentic SAST overlaps the pentest by default: it starts here and is joined per class before
       // reconciliation, so preliminary analysis and reconnaissance never wait on it. Under a
       // concurrency limit it finishes first instead, so the two never compete for the model.
-      const settlement = settleCapella();
+      let stage0CodemapRef: { readonly dirPath: string; readonly manifestSha256: string } | undefined;
+      try {
+        const ref = await deterministicActs.buildStaticCodemap(activityInput);
+        stage0CodemapRef = { dirPath: ref.dirPath, manifestSha256: ref.manifestSha256 };
+      } catch {
+        log.warn('Stage-0 static codemap failed, continuing without codemapRef');
+      }
+      const settlement = settleCapella(stage0CodemapRef);
       capellaSettlement = settlement;
       if (input.maxConcurrency !== undefined) {
         const settled = await settlement;
@@ -1443,18 +1826,383 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       state.currentPhase = 'vulnerability-exploitation';
       state.currentAgent = 'pipelines';
       await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'start');
-      const classLanes = buildPipelineConfigs().map(
-        (config) => () => runVulnExploitPipeline(config.vulnType, config.runVuln, config.runExploit, settlement),
-      );
-      // Queued last: it waits on the SARIF settlement, so it should not hold a slot while waiting.
-      const miscellaneousLane = async (): Promise<undefined> => {
-        await runMiscellaneousExploitLane(settlement);
-        return undefined;
-      };
-      const laneResults = await runWithConcurrencyLimit<VulnExploitPipelineResult | undefined>(
-        [...classLanes, miscellaneousLane],
-        input.maxConcurrency ?? PIPELINE_LANE_COUNT,
-      );
+      // Sharded runs enforce a strict phase barrier between unconfined vulnerability analysis +
+      // reconciliation (Stage 1) and confined sharded exploitation (Stage 2). Without this barrier,
+      // an unconfined vuln-analysis agent (default tools, no bubblewrap boundary) for one class
+      // could run concurrently alongside another class's confined sharded exploit instances and
+      // access their private queues/artifacts. Unsharded runs keep the classic pipelined schedule.
+      let laneResults: PromiseSettledResult<VulnExploitPipelineResult | undefined>[];
+      if (laneBudget.sharded) {
+        interface PreparedFixedLane {
+          readonly vulnType: VulnType;
+          readonly exploitAgentName:
+            | 'injection-exploit'
+            | 'xss-exploit'
+            | 'auth-exploit'
+            | 'ssrf-exploit'
+            | 'authz-exploit';
+          readonly vulnMetrics: AgentMetrics | null;
+          readonly decision: { readonly shouldExploit: boolean; readonly vulnerabilityCount: number };
+          readonly shouldRunExploit: boolean;
+        }
+        type FixedStage1Outcome =
+          | { readonly kind: 'ready'; readonly lane: PreparedFixedLane }
+          | { readonly kind: 'settled'; readonly result: VulnExploitPipelineResult };
+
+        const configs = buildPipelineConfigs();
+        const fixedStage1 = configs.map((config) => async (): Promise<FixedStage1Outcome> => {
+          const vulnAgentName = `${config.vulnType}-vuln` as AgentName;
+          const exploitAgentName = `${config.vulnType}-exploit` as PreparedFixedLane['exploitAgentName'];
+          let reconciliationStarted = false;
+          let reconciliationCompleted = false;
+          try {
+            let vulnMetrics: AgentMetrics | null = null;
+            if (shouldSkip(vulnAgentName)) {
+              markCompleted(vulnAgentName);
+            } else {
+              vulnMetrics = await laneSlotPool.withSlots(1, 1, () => config.runVuln());
+              state.agentMetrics[vulnAgentName] = vulnMetrics;
+              markCompleted(vulnAgentName);
+              if (input.checkpointsEnabled)
+                await deterministicActs.saveCheckpoint(activityInput, vulnAgentName, 'vulnerability-analysis', state);
+            }
+
+            const settled = await settlement;
+            if (settled.outcome === 'cancelled') throw settled.error;
+
+            reconciliationStarted = true;
+            await laneSlotPool.withSlots(1, 1, () => reconcileClass(config.vulnType, settled.sarif));
+            reconciliationCompleted = true;
+            const decision = await deterministicActs.checkExploitationQueue(activityInput, config.vulnType);
+            if (exploit && shouldSkip(exploitAgentName)) {
+              markCompleted(exploitAgentName);
+              return {
+                kind: 'settled',
+                result: {
+                  vulnType: config.vulnType,
+                  vulnMetrics,
+                  exploitMetrics: null,
+                  exploitDecision: {
+                    shouldExploit: decision.shouldExploit,
+                    vulnerabilityCount: decision.vulnerabilityCount,
+                  },
+                  error: null,
+                },
+              };
+            }
+            if (exploit && wasSkippedPreviously(exploitAgentName) && !decision.shouldExploit) {
+              markSkipped(exploitAgentName);
+              return {
+                kind: 'settled',
+                result: {
+                  vulnType: config.vulnType,
+                  vulnMetrics,
+                  exploitMetrics: null,
+                  exploitDecision: {
+                    shouldExploit: decision.shouldExploit,
+                    vulnerabilityCount: decision.vulnerabilityCount,
+                  },
+                  error: null,
+                },
+              };
+            }
+            if (exploit && decision.shouldExploit) {
+              return {
+                kind: 'ready',
+                lane: {
+                  vulnType: config.vulnType,
+                  exploitAgentName,
+                  vulnMetrics,
+                  decision: {
+                    shouldExploit: decision.shouldExploit,
+                    vulnerabilityCount: decision.vulnerabilityCount,
+                  },
+                  shouldRunExploit: true,
+                },
+              };
+            }
+            if (exploit) {
+              await persistSkipped(exploitAgentName);
+              if (input.checkpointsEnabled)
+                await deterministicActs.saveCheckpoint(activityInput, exploitAgentName, 'exploitation', state);
+            }
+            return {
+              kind: 'settled',
+              result: {
+                vulnType: config.vulnType,
+                vulnMetrics,
+                exploitMetrics: null,
+                exploitDecision: {
+                  shouldExploit: decision.shouldExploit,
+                  vulnerabilityCount: decision.vulnerabilityCount,
+                },
+                error: null,
+              },
+            };
+          } catch (error) {
+            if (hasCancellationInCauseChain(error)) throw error;
+            const message =
+              reconciliationStarted && !reconciliationCompleted ? CLASS_RECONCILIATION_FAILURE : CLASS_PIPELINE_FAILURE;
+            if (reconciliationStarted && !reconciliationCompleted) {
+              state.failedReconciliations.push({ vulnerabilityClass: config.vulnType, error: message });
+              addPartialReason({ code: 'class_reconciliation_failed', vulnerabilityClass: config.vulnType });
+            } else {
+              addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: config.vulnType });
+            }
+            return {
+              kind: 'settled',
+              result: {
+                vulnType: config.vulnType,
+                vulnMetrics: state.agentMetrics[vulnAgentName] ?? null,
+                exploitMetrics: state.agentMetrics[exploitAgentName] ?? null,
+                exploitDecision: null,
+                error: message,
+              },
+            };
+          }
+        });
+
+        type MiscStage1Outcome =
+          | { readonly kind: 'done' }
+          | { readonly kind: 'ready'; readonly vulnerabilityCount: number };
+
+        const miscStage1 = async (): Promise<MiscStage1Outcome> => {
+          const settled = await settlement;
+          if (settled.outcome === 'cancelled') throw settled.error;
+          if (miscellaneousLaneIsSettled(miscellaneousOutcome)) {
+            if (miscellaneousOutcome === 'completed') markCompleted('miscellaneous-exploit');
+            return { kind: 'done' };
+          }
+          const sarif = settled.sarif;
+          if (sarif === undefined && miscellaneousOutcome !== 'expected') {
+            return { kind: 'done' };
+          }
+          let reconciliationCompleted = false;
+          try {
+            if (sarif !== undefined) {
+              await seedMiscellaneousActs.seedEmptyProducerQueue({ sessionId });
+              await laneSlotPool.withSlots(1, 1, () => reconcileClass('miscellaneous', sarif));
+            }
+            reconciliationCompleted = true;
+            const decision = await deterministicActs.checkExploitationQueue(activityInput, 'miscellaneous' as VulnType);
+            if (!exploit) {
+              const persisted = await deterministicActs.persistMiscellaneousOutcome(
+                activityInput,
+                'exploitation_disabled',
+              );
+              applyDurableSummary(persisted);
+              return { kind: 'done' };
+            }
+            if (!decision.shouldExploit) {
+              const persisted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'not_actionable');
+              applyDurableSummary(persisted);
+              return { kind: 'done' };
+            }
+            const admitted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'expected');
+            applyDurableSummary(admitted);
+            if (shouldSkip('miscellaneous-exploit')) {
+              markCompleted('miscellaneous-exploit');
+              const persisted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'completed');
+              applyDurableSummary(persisted);
+              return { kind: 'done' };
+            }
+            return { kind: 'ready', vulnerabilityCount: decision.vulnerabilityCount };
+          } catch (error) {
+            if (hasCancellationInCauseChain(error)) throw error;
+            miscellaneousFailed = true;
+            const message = reconciliationCompleted ? MISCELLANEOUS_PIPELINE_FAILURE : CLASS_RECONCILIATION_FAILURE;
+            if (!reconciliationCompleted) {
+              state.failedReconciliations.push({ vulnerabilityClass: 'miscellaneous', error: message });
+              addPartialReason({ code: 'class_reconciliation_failed', vulnerabilityClass: 'miscellaneous' });
+            } else {
+              addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: 'miscellaneous' });
+            }
+            addNonFatal({
+              phase: reconciliationCompleted ? 'miscellaneous-pipeline' : 'reconciliation:miscellaneous',
+              error: message,
+            });
+            return { kind: 'done' };
+          }
+        };
+
+        // Stage 1 barrier: EVERY unconfined vulnerability-analysis agent and reconciliation settles
+        // before ANY confined sharded exploit lane starts.
+        const stage1Settled = await Promise.allSettled<FixedStage1Outcome | MiscStage1Outcome>([
+          ...fixedStage1.map((step) => step()),
+          miscStage1(),
+        ]);
+        const miscStage1Settled = stage1Settled[stage1Settled.length - 1];
+        if (miscStage1Settled?.status === 'rejected') throw miscStage1Settled.reason;
+        const fixedStage1Settled = stage1Settled.slice(0, -1) as PromiseSettledResult<FixedStage1Outcome>[];
+        const cancelledStage1 = fixedStage1Settled.find(
+          (result): result is PromiseRejectedResult =>
+            result.status === 'rejected' && hasCancellationInCauseChain(result.reason),
+        );
+        if (cancelledStage1) throw cancelledStage1.reason;
+
+        // If every fixed class already failed during Stage 1 (or any unattributable rejection
+        // escaped), short-circuit immediately instead of burning Stage-2 exploit LLM sessions.
+        const stage1PreFailures = fixedStage1Settled.filter(
+          (result) =>
+            result.status === 'rejected' || (result.value.kind === 'settled' && result.value.result.error !== null),
+        );
+        if (
+          stage1PreFailures.length === ALL_VULN_CLASSES.length ||
+          fixedStage1Settled.some((result) => result.status === 'rejected')
+        ) {
+          aggregatePipelineResults(
+            fixedStage1Settled.map(
+              (result): PromiseSettledResult<VulnExploitPipelineResult> =>
+                result.status === 'rejected'
+                  ? result
+                  : {
+                      status: 'fulfilled',
+                      value:
+                        result.value.kind === 'settled'
+                          ? result.value.result
+                          : {
+                              vulnType: result.value.lane.vulnType,
+                              vulnMetrics: result.value.lane.vulnMetrics,
+                              exploitMetrics: null,
+                              exploitDecision: result.value.lane.decision,
+                              error: null,
+                            },
+                    },
+            ),
+          );
+        }
+
+        // Stage 2: ONLY confined sharded exploit lanes run here, sharing `laneSlotPool`
+        // (global <= globalLimit, per-category <= perCategoryLimit).
+        const fixedStage2 = fixedStage1Settled.map((settledOutcome) => async (): Promise<VulnExploitPipelineResult> => {
+          if (settledOutcome.status === 'rejected') throw settledOutcome.reason;
+          if (settledOutcome.value.kind === 'settled') return settledOutcome.value.result;
+          const { vulnType, exploitAgentName, vulnMetrics, decision } = settledOutcome.value.lane;
+          try {
+            const desired = desiredExploitShards(laneBudget.perCategoryLimit, decision.vulnerabilityCount);
+            const minSlots = recommendedMinExploitSlots(
+              laneBudget.globalLimit,
+              laneBudget.perCategoryLimit,
+              decision.vulnerabilityCount,
+            );
+            const exploitMetrics = await laneSlotPool.withSlots(
+              minSlots,
+              desired,
+              async (granted) => {
+                const opKey = `exploit-lane:${vulnType}`;
+                const opLabel = `Exploit ${vulnType}`;
+                const startedAt = startOperation(opKey, opLabel);
+                try {
+                  const shardMetrics = await a.runExploitLaneInstances(
+                    activityInput,
+                    exploitAgentName,
+                    vulnType,
+                    granted,
+                  );
+                  completeOperation(opKey, opLabel, startedAt);
+                  return aggregateLaneInstanceMetrics(shardMetrics);
+                } catch (error) {
+                  failOperation(opKey, opLabel, startedAt);
+                  throw error;
+                }
+              },
+              decision.vulnerabilityCount,
+            );
+            if (exploitMetrics.skipped && exploitMetrics.costUsd === null) {
+              operationalSpendMissing = true;
+            }
+            state.agentMetrics[exploitAgentName] = exploitMetrics;
+            markCompleted(exploitAgentName);
+            if (input.checkpointsEnabled)
+              await deterministicActs.saveCheckpoint(activityInput, exploitAgentName, 'exploitation', state);
+            return {
+              vulnType,
+              vulnMetrics,
+              exploitMetrics,
+              exploitDecision: decision,
+              error: null,
+            };
+          } catch (error) {
+            if (hasCancellationInCauseChain(error)) throw error;
+            addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: vulnType });
+            return {
+              vulnType,
+              vulnMetrics: state.agentMetrics[`${vulnType}-vuln` as AgentName] ?? null,
+              exploitMetrics: state.agentMetrics[exploitAgentName] ?? null,
+              exploitDecision: null,
+              error: CLASS_PIPELINE_FAILURE,
+            };
+          }
+        });
+
+        const miscStage2 = async (): Promise<undefined> => {
+          if (miscStage1Settled?.status !== 'fulfilled') return undefined;
+          const miscPlan = miscStage1Settled.value as MiscStage1Outcome;
+          if (miscPlan.kind !== 'ready') return undefined;
+          try {
+            const desired = desiredExploitShards(laneBudget.perCategoryLimit, miscPlan.vulnerabilityCount);
+            const minSlots = recommendedMinExploitSlots(
+              laneBudget.globalLimit,
+              laneBudget.perCategoryLimit,
+              miscPlan.vulnerabilityCount,
+            );
+            const miscMetrics = await laneSlotPool.withSlots(
+              minSlots,
+              desired,
+              async (granted) => {
+                const opKey = 'exploit-lane:miscellaneous';
+                const opLabel = 'Exploit miscellaneous';
+                const startedAt = startOperation(opKey, opLabel);
+                try {
+                  const shardMetrics = await a.runExploitLaneInstances(
+                    activityInput,
+                    'miscellaneous-exploit',
+                    'miscellaneous',
+                    granted,
+                  );
+                  completeOperation(opKey, opLabel, startedAt);
+                  return aggregateLaneInstanceMetrics(shardMetrics);
+                } catch (error) {
+                  failOperation(opKey, opLabel, startedAt);
+                  throw error;
+                }
+              },
+              miscPlan.vulnerabilityCount,
+            );
+            if (miscMetrics.skipped && miscMetrics.costUsd === null) {
+              operationalSpendMissing = true;
+            }
+            state.agentMetrics['miscellaneous-exploit'] = miscMetrics;
+            const persisted = await deterministicActs.persistMiscellaneousOutcome(activityInput, 'completed');
+            applyDurableSummary(persisted);
+            markCompleted('miscellaneous-exploit');
+          } catch (error) {
+            if (hasCancellationInCauseChain(error)) throw error;
+            miscellaneousFailed = true;
+            addPartialReason({ code: 'class_pipeline_failed', vulnerabilityClass: 'miscellaneous' });
+            addNonFatal({ phase: 'miscellaneous-pipeline', error: MISCELLANEOUS_PIPELINE_FAILURE });
+          }
+          return undefined;
+        };
+
+        laneResults = await Promise.allSettled<VulnExploitPipelineResult | undefined>([
+          ...fixedStage2.map((step) => step()),
+          miscStage2(),
+        ]);
+      } else {
+        const classLanes = buildPipelineConfigs().map(
+          (config) => () => runVulnExploitPipeline(config.vulnType, config.runVuln, config.runExploit, settlement),
+        );
+        // Queued last: it waits on the SARIF settlement, so it should not hold a slot while waiting.
+        const miscellaneousLane = async (): Promise<undefined> => {
+          await runMiscellaneousExploitLane(settlement);
+          return undefined;
+        };
+        laneResults = await Promise.allSettled<VulnExploitPipelineResult | undefined>([
+          ...classLanes.map((lane) => lane()),
+          miscellaneousLane(),
+        ]);
+      }
       // The miscellaneous lane only rejects on cancellation, which must propagate.
       const miscellaneousResult = laneResults[laneResults.length - 1];
       if (miscellaneousResult?.status === 'rejected') throw miscellaneousResult.reason;
@@ -1462,10 +2210,37 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       if (state.failedPipelines.length > 0) {
         activityInput.failedClasses = state.failedPipelines.map((failure) => failure.vulnType);
       }
+      // Every lane has settled, so the shared lane-private tree has no remaining caller. Pass the
+      // complete class failure state (including post-reconciliation `miscellaneous` failures) so a
+      // partial run never wipes the private inputs needed to debug it.
+      if (
+        shouldCleanLaneWorkspace({
+          sharded: laneBudget.sharded || resumeState?.lanePrivateExists === true,
+          failedPipelineCount: state.failedPipelines.length,
+          failedReconciliationCount: state.failedReconciliations.length,
+          failedMiscellaneousCount: miscellaneousFailed ? 1 : 0,
+          partialReasons,
+        })
+      ) {
+        await deterministicActs.cleanupLaneWorkspace(activityInput);
+      }
       await deterministicActs.logPhaseTransition(activityInput, 'vulnerability-exploitation', 'complete');
+    } else if (
+      resumeState?.lanePrivateExists === true &&
+      shouldCleanLaneWorkspace({
+        sharded: true,
+        failedPipelineCount: state.failedPipelines.length,
+        failedReconciliationCount: state.failedReconciliations.length,
+        failedMiscellaneousCount: miscellaneousFailed ? 1 : 0,
+        partialReasons,
+      })
+    ) {
+      await deterministicActs.cleanupLaneWorkspace(activityInput);
     }
 
-    await finalizeReportPipeline();
+    if (STAGE_INDEX[stopAfterStage] >= 4 && input.triggerL4After !== false) {
+      await finalizeReportPipeline();
+    }
 
     // One terminal contract everywhere: reaching this point proved the canonical report
     // (a failed proof throws), so the durable reason set alone decides completed vs partial.

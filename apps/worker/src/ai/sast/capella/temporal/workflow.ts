@@ -389,6 +389,8 @@ export async function capellaWorkflow(input: CapellaWorkflowInput): Promise<Cape
 
     currentStage = await beginStage('research');
     const researchPolicy = scaledResearchPolicy(researchBudgetFactor(input.auditWorkers ?? CAPELLA_AUDIT_CONCURRENCY));
+    // Budget baseline (2) is independent of the concurrency default, so an unset auditWorkers now
+    // scales research budgets from upstream semantics instead of the widened local default.
     const researchActivities = proxyActivities<Pick<CapellaActivityRegistry, 'capellaResearch'>>(
       activityOptions(researchPolicy),
     );
@@ -402,6 +404,18 @@ export async function capellaWorkflow(input: CapellaWorkflowInput): Promise<Cape
     lastGoodFindings = { artifact: research.artifact, stage: 'research', findingCount: research.value.findingCount };
 
     if (research.value.findingCount === 0) {
+      const salvagedZeroWithFailures =
+        research.value.coverage === 'reduced' && (research.value.reduction?.failedAuditUnitCount ?? 0) > 0;
+      if (salvagedZeroWithFailures) {
+        await signalStage('research', 'failed');
+        return failedResult(
+          startedAt,
+          accumulator,
+          'research',
+          'Capella research failed on audit shard(s) and salvaged zero findings.',
+          'RESEARCH_PARTIAL_EMPTY',
+        );
+      }
       currentStage = await beginStage('export');
       const exported = await exportActivities.capellaExport(exportInput(input));
       await endStage('export', exported);
@@ -483,7 +497,13 @@ export async function capellaWorkflow(input: CapellaWorkflowInput): Promise<Cape
     await signalStage(failedStage, 'failed');
     const details = acceptFailureDetails(accumulator, error);
     const safeError = capellaSafeFailureMessage(applicationFailure(error)?.type);
-    if (failedStage === 'export') {
+    if (
+      failedStage === 'export' ||
+      failedStage === 'architecture' ||
+      failedStage === 'threat-model' ||
+      failedStage === 'plan' ||
+      lastGoodFindings === undefined
+    ) {
       return failedResult(startedAt, accumulator, failedStage, safeError, details?.code);
     }
 
@@ -491,7 +511,7 @@ export async function capellaWorkflow(input: CapellaWorkflowInput): Promise<Cape
     const fallbackReduction: AgenticSastFallbackReduction = {
       stage: failedStage,
       reason: 'failed_stage_fallback',
-      fallbackFindingCount: lastGoodFindings?.findingCount ?? 0,
+      fallbackFindingCount: lastGoodFindings.findingCount,
     };
     const failedApplication = applicationFailure(error);
     const fallbackFailure: CapellaFallbackFailure = {
@@ -504,8 +524,9 @@ export async function capellaWorkflow(input: CapellaWorkflowInput): Promise<Cape
     accumulator.reductions.push(fallbackReduction);
 
     try {
+      await beginStage('export');
       const fallbackExport = await exportActivities.capellaExport(
-        exportInput(input, lastGoodFindings?.artifact, lastGoodFindings?.stage, fallbackReduction, fallbackFailure),
+        exportInput(input, lastGoodFindings.artifact, lastGoodFindings.stage, fallbackReduction, fallbackFailure),
       );
       await endStage('export', fallbackExport);
       const recoveredFailure: CapellaRecoveredFailure = {

@@ -29,8 +29,11 @@ import type { KbResult, PlanResult, ThreatModelResult } from './schemas.js';
 // prompt contract only when a cross-stage change must invalidate every Capella artifact.
 export const CAPELLA_FORMAT_VERSION = '1';
 export const CAPELLA_PROMPT_SET_VERSION = 'capella-prompts.v1';
-export const CAPELLA_TRIAGE_CONCURRENCY = 4;
-export const CAPELLA_AUDIT_CONCURRENCY = 2;
+// Default pool sizes for Capella triage, audit, and sharded review. Keep aligned with the
+// research budget baseline below so widening concurrency does not multiply per-audit timeouts.
+export const CAPELLA_TRIAGE_CONCURRENCY = 8;
+export const CAPELLA_AUDIT_CONCURRENCY = 8;
+export const CAPELLA_REVIEW_CONCURRENCY = 8;
 
 export const ZERO_CAPELLA_USAGE: CapellaUsage = {
   inputTokens: 0,
@@ -61,6 +64,8 @@ export interface CapellaStageInput {
   readonly codePathFocus: readonly string[];
   readonly pipelineTestingMode: boolean;
   readonly timeoutMs: number;
+  readonly globalLlmConcurrency?: number;
+  readonly codemapRef?: { readonly dirPath: string; readonly manifestSha256: string };
 }
 
 /** Non-serializable activity dependencies supplied by the Temporal wrapper. */
@@ -68,6 +73,10 @@ export interface CapellaStageRuntime {
   readonly executor: CapellaAgentExecutor;
   readonly repositoryTools: readonly CapellaTool[];
   readonly signal: AbortSignal;
+  readonly attempt?: number;
+  readonly maximumAttempts?: number;
+  readonly isFinalAttempt?: boolean;
+  readonly deadlineMs?: number;
 }
 
 export interface CompletedStage<T> {
@@ -116,6 +125,7 @@ export interface ResearchAuditCoverage {
   readonly consideredCount: number;
   readonly completedCount: number;
   readonly salvagedSessionCount: number;
+  readonly failedCount?: number;
 }
 
 export interface ResearchValue extends FindingSetValue {
@@ -173,6 +183,14 @@ export interface ExportValue {
 
 export interface FindingStageInput extends CapellaStageInput {
   readonly findingsArtifact: CapellaArtifactRef;
+  /** Concurrent review shard sessions; unset means the single-session legacy path. */
+  readonly reviewWorkers?: number;
+  /** Concurrent critic shard sessions; unset means single-session legacy path. */
+  readonly criticWorkers?: number;
+  /** Concurrent confirm shard sessions; unset means single-session legacy path. */
+  readonly confirmWorkers?: number;
+  /** Concurrent calibrate shard sessions; unset means single-session legacy path. */
+  readonly calibrateWorkers?: number;
 }
 
 export interface KnowledgeFindingStageInput extends FindingStageInput {

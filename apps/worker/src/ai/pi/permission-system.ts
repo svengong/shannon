@@ -102,6 +102,39 @@ export function permissionSystemConfigExists(agentDir: string): boolean {
   return fs.existsSync(permissionSystemConfigPath(agentDir));
 }
 
+function compileFlatPermissionPattern(pattern: string): RegExp {
+  const escaped = pattern.replace(/[\\^$.|+()[\]{}]/gu, '\\$&').replace(/\*/gu, '.*').replace(/\?/gu, '.');
+  return new RegExp(`^${escaped}$`, 'u');
+}
+
+/**
+ * Evaluate the persisted pi-permission-system path deny rules directly on host-side tools
+ * (`symbol-tools`, `glob`) so tools whose parameter schema does not use `input.path` can never
+ * bypass `code_path` avoids.
+ */
+export function isPathDeniedByPermissionConfig(candidatePath: string, agentDir: string = getAgentDir()): boolean {
+  const configPath = permissionSystemConfigPath(agentDir);
+  if (!fs.existsSync(configPath)) return false;
+  let parsed: PermissionSystemConfig;
+  try {
+    parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as PermissionSystemConfig;
+  } catch {
+    return false;
+  }
+  const pathRules = parsed?.permission?.path;
+  if (!pathRules || typeof pathRules !== 'object') return false;
+  const posix = candidatePath.replace(/\\/gu, '/').replace(/^\.\//u, '');
+  let denied = false;
+  for (const [pattern, decision] of Object.entries(pathRules)) {
+    if (pattern === '*') continue;
+    const re = compileFlatPermissionPattern(pattern);
+    if (re.test(posix) || re.test(posix.replace(/^\/+/u, ''))) {
+      denied = decision === 'deny';
+    }
+  }
+  return denied;
+}
+
 /**
  * Sync the distributed config's `code_path` avoids into the extension's global
  * config (`<agentDir>/extensions/pi-permission-system/config.json`). When there

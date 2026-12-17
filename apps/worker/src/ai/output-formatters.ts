@@ -32,7 +32,7 @@ interface ToolCallInput {
 // registered agent's exact display name first, then falls back to a keyword match against the raw
 // description, so a caller passing an ad hoc description string still gets a reasonable tag
 // instead of the generic one.
-export function getAgentPrefix(description: string): string {
+export function getAgentPrefix(description: string, instanceIndex?: number): string {
   const agentPrefixes: Record<string, string> = {
     'injection-vuln': '[Injection]',
     'xss-vuln': '[XSS]',
@@ -44,22 +44,34 @@ export function getAgentPrefix(description: string): string {
     'auth-exploit': '[Auth]',
     'authz-exploit': '[Authz]',
     'ssrf-exploit': '[SSRF]',
+    'miscellaneous-exploit': '[Misc]',
   };
 
+  let base = '[Agent]';
+  let matched = false;
   for (const [agentName, prefix] of Object.entries(agentPrefixes)) {
     const agent = AGENTS[agentName as keyof typeof AGENTS];
     if (agent && description.includes(agent.displayName)) {
-      return prefix;
+      base = prefix;
+      matched = true;
+      break;
     }
   }
 
-  if (description.includes('injection')) return '[Injection]';
-  if (description.includes('xss')) return '[XSS]';
-  if (description.includes('authz')) return '[Authz]'; // Check authz before auth
-  if (description.includes('auth')) return '[Auth]';
-  if (description.includes('ssrf')) return '[SSRF]';
+  if (!matched) {
+    if (description.includes('injection')) base = '[Injection]';
+    else if (description.includes('xss')) base = '[XSS]';
+    else if (description.includes('authz'))
+      base = '[Authz]'; // Check authz before auth
+    else if (description.includes('auth')) base = '[Auth]';
+    else if (description.includes('ssrf')) base = '[SSRF]';
+    else if (description.includes('miscellaneous')) base = '[Misc]';
+  }
 
-  return '[Agent]';
+  if (instanceIndex === undefined) {
+    return base;
+  }
+  return `${base.slice(0, -1)}#${instanceIndex}]`;
 }
 
 /** Extract domain from URL for display. */
@@ -198,6 +210,7 @@ export function formatAssistantOutput(
   context: ExecutionContext,
   turnCount: number,
   description: string,
+  instanceIndex?: number,
 ): string[] {
   if (!text.trim()) {
     return [];
@@ -205,7 +218,7 @@ export function formatAssistantOutput(
 
   if (context.isParallelExecution) {
     // Compact, attributed output for interleaved parallel agents.
-    return [`${getAgentPrefix(description)} ${text}`];
+    return [`${getAgentPrefix(description, instanceIndex)} ${text}`];
   }
   // Full turn output for sequential agents.
   return [`\n    Turn ${turnCount} (${description}):`, `    ${text}`];
@@ -224,6 +237,7 @@ export function formatToolCall(
   args: Record<string, unknown> | undefined,
   context: ExecutionContext,
   description: string,
+  instanceIndex?: number,
 ): string[] {
   const input = (args ?? {}) as ToolCallInput;
   let line: string | null;
@@ -247,7 +261,7 @@ export function formatToolCall(
   if (!line) return [];
 
   if (context.isParallelExecution) {
-    return [`${getAgentPrefix(description)} ${line}`];
+    return [`${getAgentPrefix(description, instanceIndex)} ${line}`];
   }
   return [`    ${line}`];
 }
@@ -283,9 +297,10 @@ export function formatCompletionMessage(
   description: string,
   turnCount: number,
   duration: number,
+  instanceIndex?: number,
 ): string {
   if (context.isParallelExecution) {
-    return `${getAgentPrefix(description)} Complete (${turnCount} turns, ${formatDuration(duration)})`;
+    return `${getAgentPrefix(description, instanceIndex)} Complete (${turnCount} turns, ${formatDuration(duration)})`;
   }
 
   if (context.useCleanOutput) {

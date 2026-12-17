@@ -44,3 +44,19 @@ remain the property of their respective copyright holders.
 
 Modifications:
 Copyright © 2026 Keygraph, Inc.
+
+## Tree-sitter (web-tree-sitter & tree-sitter-wasms)
+
+Shannon's static codemap and symbol navigation use `web-tree-sitter` and
+`tree-sitter-wasms`.
+
+- Projects: https://github.com/tree-sitter/tree-sitter, https://github.com/Gregoor/tree-sitter-wasms
+- License:  MIT
+
+## Semgrep OSS
+
+Shannon's worker container bundles Semgrep OSS for offline security sink
+indexing (`--metrics=off`).
+
+- Project:  https://github.com/semgrep/semgrep
+- License:  GNU Lesser General Public License v2.1 (LGPL-2.1)

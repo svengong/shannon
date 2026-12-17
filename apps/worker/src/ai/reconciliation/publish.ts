@@ -6,20 +6,23 @@
 
 /** Deterministic OSS queue shaping and lost-acknowledgement-safe class publication. */
 
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, rename, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   blobShaFromHead,
   commitExactPaths,
   ExactPathCommitMismatchError,
   lastCommitForPathAtHead,
+  LockOrderViolationError,
   readCommittedFile,
   restorePathsFromHead,
   withGitRepoLock,
 } from '../../services/git-manager.js';
 import type { ActivityLogger } from '../../types/activity-logger.js';
 import type { ReconciliationClass } from '../../types/reconciliation.js';
+import { atomicWrite } from '../../utils/file-io.js';
+import { WorkspaceLockHelperUnavailableError, WorkspaceLockLostError } from '../../utils/workspace-lock.js';
 import {
   ArtifactIntegrityError,
   PublicationConflictError,
@@ -526,17 +529,6 @@ async function preflightSymlinks(deliverablesDir: string, relativePaths: readonl
   }
 }
 
-async function writeFileReplacingEntry(absolutePath: string, contents: string): Promise<void> {
-  const temporaryPath = `${absolutePath}.tmp-${randomUUID()}`;
-  try {
-    await writeFile(temporaryPath, contents, { flag: 'wx' });
-    await rename(temporaryPath, absolutePath);
-  } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
-    throw error;
-  }
-}
-
 async function expectedChangedPaths(deliverablesDir: string, files: readonly PublicationFile[]): Promise<string[]> {
   const changed: string[] = [];
   for (const file of files) {
@@ -597,9 +589,16 @@ async function commitPreparedPublication(
 
   try {
     for (const file of prepared.files) {
-      await writeFileReplacingEntry(path.join(args.deliverablesDir, file.path), file.contents);
+      await atomicWrite(path.join(args.deliverablesDir, file.path), file.contents);
     }
   } catch (error) {
+    if (
+      error instanceof WorkspaceLockLostError ||
+      error instanceof LockOrderViolationError ||
+      error instanceof WorkspaceLockHelperUnavailableError
+    ) {
+      throw error;
+    }
     await restorePathsFromHead(args.deliverablesDir, ownedPaths);
     throw error instanceof ReconciliationError
       ? error
@@ -617,6 +616,13 @@ async function commitPreparedPublication(
     );
     commitHash = committed.commitHash;
   } catch (error) {
+    if (
+      error instanceof WorkspaceLockLostError ||
+      error instanceof LockOrderViolationError ||
+      error instanceof WorkspaceLockHelperUnavailableError
+    ) {
+      throw error;
+    }
     await restorePathsFromHead(args.deliverablesDir, ownedPaths);
     if (error instanceof ExactPathCommitMismatchError) {
       throw new PublicationConflictError('Publication staged path set differs from its exact prepared delta');

@@ -6,8 +6,7 @@
 
 /** Best-effort, narrow customer output publication. */
 
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   ASSEMBLED_REPORT_FILENAME,
@@ -17,6 +16,8 @@ import {
   SARIF_FILENAME,
 } from '../paths.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
+import { atomicRemove, atomicWrite, fileExists } from '../utils/file-io.js';
+import { WorkspaceLockLostError } from '../utils/workspace-lock.js';
 import { type PdfProvenance, pdfMatchesProvenance } from './pdf-renderer.js';
 
 interface SurfaceOutput {
@@ -41,10 +42,12 @@ function errorLabel(error: unknown): string {
 }
 
 async function removeIfPresent(filePath: string): Promise<boolean> {
+  if (!(await fileExists(filePath))) return false;
   try {
-    await unlink(filePath);
+    await atomicRemove(filePath);
     return true;
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) throw error;
     if (isErrno(error, 'ENOENT')) return false;
     throw error;
   }
@@ -59,20 +62,11 @@ async function atomicCopy(sourcePath: string, destinationPath: string): Promise<
   } catch (error) {
     if (!isErrno(error, 'ENOENT')) throw error;
   }
-  // Write to a unique temp path then rename, so a crash mid-write never leaves a partial file
-  // at the customer destination. `wx` fails rather than reusing a leftover temp file.
-  const temporaryPath = `${destinationPath}.tmp-${randomUUID()}`;
-  try {
-    await writeFile(temporaryPath, contents, { flag: 'wx' });
-    await rename(temporaryPath, destinationPath);
-    const verified = await readFile(destinationPath);
-    if (!verified.equals(contents)) {
-      const error = new Error('customer copy verification failed') as NodeJS.ErrnoException;
-      error.code = 'EIO';
-      throw error;
-    }
-  } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
+  await atomicWrite(destinationPath, contents);
+  const verified = await readFile(destinationPath);
+  if (!verified.equals(contents)) {
+    const error = new Error('customer copy verification failed') as NodeJS.ErrnoException;
+    error.code = 'EIO';
     throw error;
   }
 }
@@ -110,6 +104,7 @@ async function surfaceProvenancedPdf(args: {
       args.surfaced.push(FINAL_REPORT_PDF_FILENAME);
       args.logger.info(`Surfaced ${FINAL_REPORT_PDF_FILENAME}`);
     } catch (error) {
+      if (error instanceof WorkspaceLockLostError) throw error;
       const warning = `The PDF report could not be produced (${errorLabel(error)}). The Markdown report and the structured findings are unaffected.`;
       args.warnings.push(warning);
       args.logger.warn(warning);
@@ -120,6 +115,7 @@ async function surfaceProvenancedPdf(args: {
   try {
     await removeIfPresent(sourcePath);
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) throw error;
     const warning = `An out-of-date PDF could not be deleted (${errorLabel(error)}). Ignore any PDF in this workspace and use the Markdown report.`;
     args.warnings.push(warning);
     args.logger.warn(warning);
@@ -140,6 +136,7 @@ async function surfaceProvenancedPdf(args: {
   try {
     if (await removeIfPresent(destinationPath)) args.removedStale.push(FINAL_REPORT_PDF_FILENAME);
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) throw error;
     const warning = `An out-of-date PDF could not be deleted (${errorLabel(error)}). Ignore any PDF in this workspace and use the Markdown report.`;
     args.warnings.push(warning);
     args.logger.warn(warning);
@@ -191,6 +188,7 @@ export async function surfaceReportOutputs(args: {
       surfaced.push(output.destination);
       args.logger.info(`Surfaced ${output.destination}`);
     } catch (error) {
+      if (error instanceof WorkspaceLockLostError) throw error;
       // An absent optional source is the expected state, not a degradation: drop any stale copy
       // left by an earlier run and move on without a warning the operator would learn to ignore.
       const sourceLegitimatelyAbsent = isErrno(error, 'ENOENT') && output.removeWhenSourceMissing;
@@ -198,6 +196,7 @@ export async function surfaceReportOutputs(args: {
         try {
           if (await removeIfPresent(destinationPath)) removedStale.push(output.destination);
         } catch (cleanupError) {
+          if (cleanupError instanceof WorkspaceLockLostError) throw cleanupError;
           const warning = `Could not remove stale ${output.destination} (${errorLabel(cleanupError)})`;
           warnings.push(warning);
           args.logger.warn(warning);

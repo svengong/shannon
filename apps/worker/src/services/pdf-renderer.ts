@@ -17,13 +17,15 @@
  */
 
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { TYPST_BRAND } from '../branding.js';
+import { atomicWrite } from '../utils/file-io.js';
+import { getActiveWorkspaceLockSignal, WorkspaceLockLostError } from '../utils/workspace-lock.js';
 import { adaptReportToTypst } from './report-json-adapter.js';
 import type { ReportData } from './report-renderer.js';
 
@@ -56,6 +58,8 @@ export interface RenderReportPdfOptions {
   readonly tester?: string;
   /** Wordmark shown on the cover. Defaults to "Shannon | AI Pentester by Keygraph". */
   readonly brand?: string;
+  /** Optional external cancellation signal (e.g. Temporal activity cancellation during unlocked Phase B). */
+  readonly signal?: AbortSignal;
 }
 
 function sha256(contents: Uint8Array): string {
@@ -167,31 +171,43 @@ export async function renderReportPdf(options: RenderReportPdfOptions): Promise<
 
     await writeFile(dataInWorkDir, JSON.stringify(typstData), 'utf-8');
 
-    await execFileAsync('typst', [
-      'compile',
-      '--root',
-      workDir,
-      '--input',
-      `data=/${DATA_FILENAME}`,
-      '--input',
-      `tester=${tester}`,
-      '--input',
-      `brand=${brand}`,
-      templateInWorkDir,
-      pdfInWorkDir,
-    ]);
-
-    await mkdir(path.dirname(outputPath), { recursive: true });
-    // Publish the compiled PDF by atomic rename, so a reader never observes a half-written file
-    // at outputPath and provenance can be recorded only after the complete bytes are in place.
-    const outputAttemptPath = `${outputPath}.tmp-${randomUUID()}`;
+    const lockSignal = getActiveWorkspaceLockSignal();
+    const combinedSignal =
+      lockSignal !== undefined && options.signal !== undefined
+        ? AbortSignal.any([lockSignal, options.signal])
+        : (lockSignal ?? options.signal);
     try {
-      await copyFile(pdfInWorkDir, outputAttemptPath);
-      await rename(outputAttemptPath, outputPath);
+      await execFileAsync(
+        'typst',
+        [
+          'compile',
+          '--root',
+          workDir,
+          '--input',
+          `data=/${DATA_FILENAME}`,
+          '--input',
+          `tester=${tester}`,
+          '--input',
+          `brand=${brand}`,
+          templateInWorkDir,
+          pdfInWorkDir,
+        ],
+        { timeout: 120_000, ...(combinedSignal !== undefined && { signal: combinedSignal }) },
+      );
     } catch (error) {
-      await unlink(outputAttemptPath).catch(() => undefined);
+      if (lockSignal?.aborted) {
+        throw lockSignal.reason instanceof WorkspaceLockLostError
+          ? lockSignal.reason
+          : new WorkspaceLockLostError(outputPath, 'workspace lock lost during typst render');
+      }
       throw error;
     }
+
+    await mkdir(path.dirname(outputPath), { recursive: true });
+    // Publish the compiled PDF atomically (executing inside the active OS workspace lock helper
+    // when locked), so a reader or concurrent lock holder never observes a half-written file.
+    const pdfBytes = await readFile(pdfInWorkDir);
+    await atomicWrite(outputPath, pdfBytes);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

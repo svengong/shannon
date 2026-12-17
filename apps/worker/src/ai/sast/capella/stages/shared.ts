@@ -23,8 +23,66 @@ import {
 } from '../artifacts.js';
 import { SastContractError } from '../errors.js';
 import type { CapellaFinding } from '../finding-types.js';
-import type { CapellaArtifactRef, CapellaStageInput, CompletedStage, StageArtifactValidator } from '../types.js';
+import { type ShardFailureKind, shardFailureKind } from '../shard-failures.js';
+import type {
+  CapellaArtifactRef,
+  CapellaStageInput,
+  CapellaStageRuntime,
+  CompletedStage,
+  StageArtifactValidator,
+} from '../types.js';
 import { isAgenticSastReduction, isCapellaFinding } from '../validation.js';
+
+const ACTIVITY_DEADLINE_SAFETY_MARGIN_MS = 15_000;
+
+/** Failure kinds ranked as a retry ladder: cancellation, then terminal, then transient. */
+const SHARD_FAILURE_RANK: Readonly<Record<ShardFailureKind, number>> = {
+  cancelled: 0,
+  terminal: 1,
+  transient: 2,
+};
+
+export interface PoolFailureLike {
+  readonly status?: 'failed';
+  readonly error: unknown;
+}
+
+/**
+ * Clamp an LLM session timeout against the Temporal activity's remaining deadline so a late retry
+ * or multi-wave stage settles before Temporal hard-kills the worker without recording partial spend.
+ */
+export function effectiveSessionTimeoutMs(requestedTimeoutMs: number, runtime: CapellaStageRuntime): number {
+  if (runtime.deadlineMs === undefined) return requestedTimeoutMs;
+  const remaining = Math.floor(runtime.deadlineMs - Date.now() - ACTIVITY_DEADLINE_SAFETY_MARGIN_MS);
+  return Math.max(1_000, Math.min(requestedTimeoutMs, remaining));
+}
+
+/**
+ * Collapse a pool's failed shards into ONE error whose retry decision does not depend on the order
+ * in which shards happened to fail.
+ */
+export function aggregateShardFailure(
+  failures: readonly PoolFailureLike[],
+  options?: {
+    readonly allowCancellation?: boolean;
+    readonly stage?: 'research' | 'review' | 'critic' | 'confirm' | 'calibrate';
+  },
+): Error {
+  const stageLabel = options?.stage ?? 'review';
+  const ranked = failures
+    .map((failure, index) => ({
+      failure,
+      index,
+      rank: SHARD_FAILURE_RANK[shardFailureKind(failure.error, options)],
+    }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index);
+  const winner = ranked[0];
+  if (!winner) return new Error(`${stageLabel} shard failed without an error`);
+  const error = winner.failure.error;
+  if (error instanceof Error) return error;
+  if (failures.length === 1) return new Error(`${stageLabel} shard failed without an Error`);
+  return new Error(`${failures.length} ${stageLabel} shards failed; first maskable failure was not an Error`);
+}
 
 export interface StageIdentity {
   readonly repositoryIdentity: string;
@@ -239,7 +297,7 @@ export async function runCollectorSession(
     const acceptedAfter = acceptedMutationCount();
     const canSalvage =
       error instanceof CapellaAgentError &&
-      error.code === 'TURN_LIMIT' &&
+      (error.code === 'TURN_LIMIT' || error.code === 'TIMEOUT') &&
       error.usage !== undefined &&
       acceptedAfter > acceptedBefore;
     if (!canSalvage) throw error;

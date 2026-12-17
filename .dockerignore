@@ -54,6 +54,12 @@ apps/cli/src/
 apps/cli/infra/
 apps/cli/tsconfig.json
 apps/cli/tsdown.config.ts
+apps/studio-server/src/
+apps/studio-server/tsconfig.json
+apps/studio-web/src/
+apps/studio-web/tsconfig.json
+apps/studio-web/vite.config.ts
+apps/studio-web/index.html
 
 # Docker files (avoid recursive copying)
 Dockerfile*
@@ -72,3 +78,8 @@ README.md
 LICENSE
 !LICENSE
 CHANGELOG.md
+
+# Local operator overrides
+models.json
+models-store.json
+.shannon-studio/

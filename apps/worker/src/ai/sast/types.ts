@@ -6,9 +6,28 @@
 
 /** Shared neutral contracts for Capella execution and SARIF handoff. */
 
+export type SarifSource =
+  | {
+      readonly kind: 'capella';
+      readonly runWorkflowId?: string;
+      readonly inputFingerprint: string;
+      readonly capellaFormatVersion: string;
+      readonly promptSetVersion: string;
+    }
+  | {
+      readonly kind: 'studio_filtered';
+      readonly sourceSha256: string;
+      readonly runId?: string;
+      readonly filteredAt: string;
+    }
+  | {
+      readonly kind: 'user_supplied';
+    };
+
 export interface SarifRef {
   path: string;
   sha256: string;
+  source?: SarifSource;
 }
 
 export const CAPELLA_STAGES = [
@@ -96,6 +115,7 @@ export interface AgenticSastResearchReduction {
   readonly affectedTriageBatchCount: number;
   readonly auditUnitCount: number;
   readonly salvagedAuditSessionCount: number;
+  readonly failedAuditUnitCount?: number;
 }
 
 /** Dedupe-stage reduction: invalid files or a salvaged turn-limit reduced coverage. */

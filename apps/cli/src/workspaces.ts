@@ -86,8 +86,12 @@ function readRecordedWorkflowIds(runDir: string): readonly string[] {
   try {
     const session = JSON.parse(fs.readFileSync(resolveRunFile(runDir, 'session.json'), 'utf-8'));
     const resumeAttempts: { workflowId?: string }[] = session.session?.resumeAttempts ?? [];
-    const ids = [session.session?.originalWorkflowId, ...resumeAttempts.map((attempt) => attempt.workflowId)];
-    return ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
+    const ids = [
+      session.session?.activeWorkflowId,
+      session.session?.originalWorkflowId,
+      ...resumeAttempts.map((attempt) => attempt.workflowId),
+    ];
+    return [...new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))];
   } catch {
     return [];
   }

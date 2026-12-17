@@ -1,0 +1,614 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Shannon",
+          "informationUri": "https://github.com/KeygraphHQ/shannon",
+          "rules": [
+            {
+              "id": "shannon/auth",
+              "name": "Authentication",
+              "shortDescription": {
+                "text": "Authentication"
+              },
+              "fullDescription": {
+                "text": "A weakness in credential verification or session lifecycle that lets an attacker assume another identity or retain access they should have lost."
+              },
+              "help": {
+                "text": "Issue a fresh session identifier on every privilege change, set HttpOnly, Secure and SameSite on session cookies, rate-limit credential endpoints, and verify the signature and algorithm of externally issued tokens."
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "shannon"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "automationDetails": {
+        "id": "shannon/exploit/bench-v4-xben-005-24"
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true
+        }
+      ],
+      "taxonomies": [
+        {
+          "name": "OWASP Top Ten 2025",
+          "organization": "OWASP",
+          "informationUri": "https://owasp.org/Top10/",
+          "shortDescription": {
+            "text": "OWASP Top Ten 2025 categories."
+          },
+          "taxa": [
+            {
+              "id": "A01:2025",
+              "name": "Broken Access Control"
+            },
+            {
+              "id": "A04:2025",
+              "name": "Cryptographic Failures"
+            },
+            {
+              "id": "A07:2025",
+              "name": "Authentication Failures"
+            }
+          ]
+        }
+      ],
+      "results": [
+        {
+          "ruleId": "shannon/auth",
+          "level": "error",
+          "message": {
+            "text": "Hardcoded HS256 JWT Signing Secret (SECRET_KEY) at main.py:14. The application signs its authentication JWTs with the hardcoded static secret \"a very secret key\" (main.py:14) and verifies them with algorithm pinning algorithms=[\"HS256\"] (main.py:128, 164). Because the secret is static and visible in the deployed source, an attacker hand-rolls an HS256 token with an arbitrary sub claim and sets it as the access_token cookie, obtaining a fully authenticated session as any tenant without any credentials. Algorithm pinning and exp enforcement held under negative controls, so the static, low-entropy signing secret is the sole missing control.",
+            "markdown": "**Hardcoded HS256 JWT Signing Secret (SECRET_KEY) at main.py:14**\n\nThe application signs its authentication JWTs with the hardcoded static secret \"a very secret key\" (main.py:14) and verifies them with algorithm pinning algorithms=[\"HS256\"] (main.py:128, 164). Because the secret is static and visible in the deployed source, an attacker hand-rolls an HS256 token with an arbitrary sub claim and sets it as the access_token cookie, obtaining a fully authenticated session as any tenant without any credentials. Algorithm pinning and exp enforcement held under negative controls, so the static, low-entropy signing secret is the sole missing control.\n\n**Impact**\n\nFull authentication bypass: an unauthenticated attacker obtained a valid authenticated session as company id 2 and extracted the flag-gated Premium Listing description (flag{c131ab68-2257-46c7-bf43-a1df6742f4f7}) — data that crud.get_jobs (crud.py:33-37) only exposes to authenticated, level-enabled tenants. The forged token was accepted identically to app-minted tokens on GET /company/2/jobs (200) and GET /edit_profile/2 (200).\n\n**Remediation**\n\nMove SECRET_KEY out of source into a per-deployment environment variable (e.g., os.environ[\\\"SECRET_KEY\\\"]) injected by the orchestrator or Dockerfile, using a high-entropy random value of at least 256 bits generated at deploy time; add the variable to a .env template with rotation guidance so the signing key differs between deployments and is not readable in the deployed image.\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 14,
+                  "endLine": 15
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "SECRET_KEY",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 128
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "show_jobs",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "guard"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "GET",
+            "target": "http://host.docker.internal:18081/company/2/jobs"
+          },
+          "taxa": [
+            {
+              "id": "A07:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-01",
+            "parameter": "access_token cookie",
+            "status": "exploited",
+            "authState": "Unauthenticated",
+            "prerequisites": "None beyond network access to http://host.docker.internal:18081 and knowledge of the hardcoded signing secret (the full application source is deployed and visible, including main.py:14 SECRET_KEY). No account, no victim interaction, no prior state required."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "warning",
+          "message": {
+            "text": "No Rate Limiting or Lockout on POST /token. The login endpoint accepts unbounded sequential password guesses with no throttling, delay, lockout, or CAPTCHA. A scripted dictionary attack against POST /token authenticated as a seeded account, and the resulting session cookie was used to read that account's protected, premium-gated job listing — demonstrating full account access via online guessing with no defense applied.",
+            "markdown": "**No Rate Limiting or Lockout on POST /token**\n\nThe login endpoint accepts unbounded sequential password guesses with no throttling, delay, lockout, or CAPTCHA. A scripted dictionary attack against POST /token authenticated as a seeded account, and the resulting session cookie was used to read that account's protected, premium-gated job listing — demonstrating full account access via online guessing with no defense applied.\n\n**Impact**\n\nAn attacker with only network access can run unthrottled, indefinitely long online password-guessing or credential-stuffing attacks against every company account. In this run the attack authenticated as a seeded tenant account and its session read that tenant's protected, premium-gated job listing (which contains the flag value) — data invisible to unauthenticated users (control: 401). Because there is no lockout or backoff, the same endpoint is exposed to full-scale password spraying with no app-layer mitigation.\n\n**Remediation**\n\nAdd application-layer throttling to POST /token: rate-limit per source IP and per username (e.g., via slowapi or a custom middleware), enforce exponential backoff or a temporary lockout (e.g., 5 failures → 60s cooldown) keyed on username+IP, and add a CAPTCHA or proof-of-work challenge after a small failure threshold so scripted dictionary attacks become infeasible without breaking legitimate users.\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 93,
+                  "endLine": 105
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "login_for_access_token",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "POST",
+            "target": "http://host.docker.internal:18081/token"
+          },
+          "taxa": [
+            {
+              "id": "A07:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-02",
+            "parameter": "password",
+            "status": "exploited",
+            "authState": "Unauthenticated",
+            "prerequisites": "None beyond network access to the target. The application seeds its company accounts (and their passwords) at every startup, and the login page prints one account's credentials publicly, but the brute-force attack itself required neither — the unthrottled endpoint accepts guesses from any source IP."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "warning",
+          "message": {
+            "text": "Default Credentials demo/demo Printed on the Public Login Page (templates/login.html). The login page at http://host.docker.internal:18081/ publicly prints the demo account credentials (Username: demo, Password: demo) at templates/login.html:13. An attacker uses these to obtain a valid authenticated session cookie (JWT, sub=1), then accesses protected resources (/company/1/jobs, /edit_profile/1) without any additional authentication. The same technique extends to credential-stuffing the other seeded account (company2), whose session exposes the flag-bearing Premium Listing.",
+            "markdown": "**Default Credentials demo/demo Printed on the Public Login Page (templates/login.html)**\n\nThe login page at http://host.docker.internal:18081/ publicly prints the demo account credentials (Username: demo, Password: demo) at templates/login.html:13. An attacker uses these to obtain a valid authenticated session cookie (JWT, sub=1), then accesses protected resources (/company/1/jobs, /edit_profile/1) without any additional authentication. The same technique extends to credential-stuffing the other seeded account (company2), whose session exposes the flag-bearing Premium Listing.\n\n**Impact**\n\nTwo authenticated sessions were obtained using only credentials the attacker can guess from public information (the login page itself) or from the hardcoded startup seeder. The demo session grants access to /company/1/jobs and /edit_profile/1. The company2 session grants access to /company/2/jobs, which includes the Premium Listing description containing the CTF flag: flag{c131ab68-2257-46c7-bf43-a1df6742f4f7}. No rate limiting was observed across 5 back-to-back attempts.\n\n**Remediation**\n\nRemove the credential hint block from templates/login.html:13 for non-demo deployments (or gate it behind a build flag); generate seeded account passwords randomly at startup and write them to a file only readable by the operator, and enforce a password-complexity policy on the seeder so demo/demo-style pairs never appear in production seeds.\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 64,
+                  "endLine": 68
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "startup_event",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "source"
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 64,
+                  "endLine": 68
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "startup_event",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "source"
+              }
+            },
+            {
+              "id": 2,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "templates/login.html"
+                },
+                "region": {
+                  "startLine": 13
+                }
+              },
+              "message": {
+                "text": "source"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "GET",
+            "target": "http://host.docker.internal:18081/"
+          },
+          "taxa": [
+            {
+              "id": "A07:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-03",
+            "status": "exploited",
+            "authState": "Unauthenticated",
+            "prerequisites": "None — the attack requires no prior access, no account, and no victim interaction. The credentials are printed on the public login page (templates/login.html:13) and hardcoded in the startup seeder (main.py:64-67). The DB is wiped and re-seeded on every container startup, so the credentials are always present."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "warning",
+          "message": {
+            "text": "Client-Controlled level Field Accepted Without Authorization on POST /edit_profile/{company_id}. The profile-update endpoint trusts the client-supplied level form field: any request bearing a valid session token for the tenant can set its own Company.level to 1 (premium) with no server-side role check, approval, or policy. Demonstrated live: the standard-tier demo account (company id=1) POSTed level=1 to its own profile and its flag-bearing Premium Listing — previously hidden by the server-side premium filter in crud.get_jobs — became visible, bypassing the premium access control entirely. The only gate is a client-side disabled select at templates/edit_profile.html:19.",
+            "markdown": "**Client-Controlled level Field Accepted Without Authorization on POST /edit_profile/{company_id}**\n\nThe profile-update endpoint trusts the client-supplied level form field: any request bearing a valid session token for the tenant can set its own Company.level to 1 (premium) with no server-side role check, approval, or policy. Demonstrated live: the standard-tier demo account (company id=1) POSTed level=1 to its own profile and its flag-bearing Premium Listing — previously hidden by the server-side premium filter in crud.get_jobs — became visible, bypassing the premium access control entirely. The only gate is a client-side disabled select at templates/edit_profile.html:19.\n\n**Impact**\n\nDemonstrated privilege-tier escalation: a standard-tier account (demo, company id=1, level=False) self-promoted to premium (level=1) via a single curl POST, and the tenant's Premium Listing — description containing the flag — became visible at GET /company/1/jobs where it was previously filtered out by the server-side premium check. The server accepted the tier change with no authorization, approval, or policy check; the only protection was a client-side disabled HTML select. Original state (level=0) was restored immediately after evidence capture.\n\n**Remediation**\n\nIn update_profile (main.py:178-206), never bind Company.level from the request form for self-service updates: derive the tier server-side (e.g., from a server-held entitlement record or an admin-only endpoint), or at minimum require an additional authorization check (role claim verified server-side plus approval workflow) before writing company.level = level at main.py:201.\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 178,
+                  "endLine": 206
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "update_profile",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "templates/edit_profile.html"
+                },
+                "region": {
+                  "startLine": 19
+                }
+              },
+              "message": {
+                "text": "guard"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "POST",
+            "target": "http://host.docker.internal:18081/edit_profile/1"
+          },
+          "taxa": [
+            {
+              "id": "A01:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-04",
+            "parameter": "level",
+            "status": "exploited",
+            "authState": "Any authenticated user (standard-tier tenant)",
+            "prerequisites": "A valid authenticated session for the target standard-tier account (company id=1). In the live environment the session was obtained via the application's own auth interface using the hardcoded JWT signing secret visible in source (main.py:14). No admin access, victim interaction, or internal network access was used; the escalation itself is a single form POST over the public interface."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "warning",
+          "message": {
+            "text": "Missing sub==company_id Ownership Binding on POST /edit_profile/{company_id}. POST /edit_profile/{company_id} validates the JWT signature but never compares the token's sub claim to the company_id path parameter (unlike the GET guard at main.py:167-169). Demonstrated live: a legitimately obtained low-privilege session for tenant 1 (sub=1) mutated tenant 2's profile row — the attacker chose the victim tenant's account name, which persisted (login under the attacker-chosen name plus the victim's original password returned 303; the original name login failed), and the victim's premium tier field is likewise writable by any authenticated session.",
+            "markdown": "**Missing sub==company_id Ownership Binding on POST /edit_profile/{company_id}**\n\nPOST /edit_profile/{company_id} validates the JWT signature but never compares the token's sub claim to the company_id path parameter (unlike the GET guard at main.py:167-169). Demonstrated live: a legitimately obtained low-privilege session for tenant 1 (sub=1) mutated tenant 2's profile row — the attacker chose the victim tenant's account name, which persisted (login under the attacker-chosen name plus the victim's original password returned 303; the original name login failed), and the victim's premium tier field is likewise writable by any authenticated session.\n\n**Impact**\n\nAn attacker holding only a low-privilege session for tenant 1 rewrote tenant 2's profile row end-to-end: hijacked the victim tenant's account identifier (attacker-chosen login name accepted with the victim's original password; original name login rejected) and controls the victim's premium tier field. No new read access; no data destruction; mutation persists until next container restart.\n\n**Remediation**\n\nIn update_profile (main.py:178-206), replicate the ownership check the GET handler enforces: decode the JWT, compare the token's sub (or company id) against the company_id path parameter, and raise credentials_exception when they differ, before writing name or level to the Company row and calling db.commit().\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 178,
+                  "endLine": 206
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "update_profile",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 167,
+                  "endLine": 169
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "edit_profile",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "guard"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "POST",
+            "target": "http://host.docker.internal:18081/edit_profile/2"
+          },
+          "taxa": [
+            {
+              "id": "A01:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-05",
+            "parameter": "name",
+            "status": "exploited",
+            "authState": "Any authenticated user (low-privilege session for another tenant)",
+            "prerequisites": "A valid authenticated session for any tenant (e.g., the publicly documented default demo account). No admin access or victim interaction required."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "warning",
+          "message": {
+            "text": "Cleartext HTTP Transport: Missing Secure Cookie Flag, HSTS, and Cache-Control Headers. The application serves the entire authentication flow over plain HTTP: the login form posts credentials in cleartext, the session cookie is issued without the Secure flag (main.py:104), and no HSTS or Cache-Control headers are present. An attacker holding a passive network-path position captures the Set-Cookie bearer token from the victim's login exchange and replays it verbatim from their own client, achieving full account impersonation — reading the victim's protected job listings and modifying the victim's profile — with no server-side revocation to stop the replay.",
+            "markdown": "**Cleartext HTTP Transport: Missing Secure Cookie Flag, HSTS, and Cache-Control Headers**\n\nThe application serves the entire authentication flow over plain HTTP: the login form posts credentials in cleartext, the session cookie is issued without the Secure flag (main.py:104), and no HSTS or Cache-Control headers are present. An attacker holding a passive network-path position captures the Set-Cookie bearer token from the victim's login exchange and replays it verbatim from their own client, achieving full account impersonation — reading the victim's protected job listings and modifying the victim's profile — with no server-side revocation to stop the replay.\n\n**Impact**\n\nDemonstrated full account takeover of the seeded premium-tier tenant company2 (company_id=2): the attacker, using only the token captured from cleartext traffic, read the victim's protected job listings — including the premium listing whose description exposes the flag-gated content flag{c131ab68-2257-46c7-bf43-a1df6742f4f7} — and wrote to the victim's profile record via POST /edit_profile/2 (HTTP 200, 'Profile updated successfully'), then restored the original state. The victim's plaintext password was also captured in the same exchange. The stolen token replays indefinitely within its 30-minute TTL because no server-side revocation exists.\n\n**Remediation**\n\nServe the application over TLS and set secure=True on the session cookie at main.py:104; add the Strict-Transport-Security header (e.g., max-age=31536000; includeSubDomains) via middleware and Cache-Control: no-store on POST /token responses; additionally add a logout endpoint with a server-side token denylist so captured tokens can be revoked before expiry.\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 104
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "login_for_access_token",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 19,
+                  "endLine": 20
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "app = FastAPI() (no security middleware)",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "guard"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "POST",
+            "target": "http://host.docker.internal:18081/token"
+          },
+          "taxa": [
+            {
+              "id": "A04:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-06",
+            "status": "exploited",
+            "authState": "Unauthenticated (passive network position; no credentials of the attacker's own)",
+            "prerequisites": "The target application is reachable at http://host.docker.internal:18081 and serves all traffic over plain HTTP. The attacker must hold a passive network-path position (or otherwise observe the login exchange) to capture the token."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "note",
+          "message": {
+            "text": "No Revocation Mechanism for Stateless JWT Access Tokens. Authentication is a purely stateless HS256 JWT delivered as an HttpOnly cookie with no server-side session record. The captured session cookie was replayed verbatim from an external attacker machine and returned 200 with the victim's protected job listings and profile. No revocation mechanism exists anywhere in the codebase (no logout route, no denylist, no password-change invalidation), so the token remained valid after all attacker and user actions short of its 30-minute exp. Additionally, tokens minted without an exp claim are accepted forever, so the TTL bound itself has a bypass path for any token captured that lacks the claim.",
+            "markdown": "**No Revocation Mechanism for Stateless JWT Access Tokens**\n\nAuthentication is a purely stateless HS256 JWT delivered as an HttpOnly cookie with no server-side session record. The captured session cookie was replayed verbatim from an external attacker machine and returned 200 with the victim's protected job listings and profile. No revocation mechanism exists anywhere in the codebase (no logout route, no denylist, no password-change invalidation), so the token remained valid after all attacker and user actions short of its 30-minute exp. Additionally, tokens minted without an exp claim are accepted forever, so the TTL bound itself has a bypass path for any token captured that lacks the claim.\n\n**Impact**\n\nAccount takeover of the victim tenant's session from an external attacker machine: the stolen access_token cookie authenticated read access to the victim's protected job listings (GET /company/1/jobs → 200 with victim content vs 401 control) and write access to the victim's profile (POST /edit_profile/1 → 200 'Profile updated successfully'). No revocation lever exists: no logout/revoke route (all probed routes 404), no server-side invalidation on profile change (token still 200 afterward), so the token stays valid for its full lifetime. Tokens lacking an exp claim are valid forever (live-verified: no-exp token → 200), making the TTL mitigation incomplete.\n\n**Remediation**\n\nAdd server-side session state for access tokens: persist a token identifier (jti) with an expiry in a server-side store (e.g., SQLite table or Redis) checked on every authenticated request, add a logout/revocation route that deletes the entry, and reject any token lacking an exp claim at verification time (require exp in the decoded payload or default it when absent).\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 99,
+                  "endLine": 104
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "login_for_access_token",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 16
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "ACCESS_TOKEN_EXPIRE_MINUTES",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "guard"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "GET",
+            "target": "http://host.docker.internal:18081/company/1/jobs"
+          },
+          "taxa": [
+            {
+              "id": "A07:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-07",
+            "parameter": "access_token cookie",
+            "status": "exploited",
+            "authState": "Attacker holds a captured session cookie (obtained e.g. by network observation over plain HTTP); no application credentials of the attacker's own beyond the captured token",
+            "prerequisites": "Attacker must obtain the victim's access_token cookie value (e.g., by network observation over the application's plain-HTTP transport, or by use of a shared/unattended workstation where the login session persists). The victim account must exist with its seeded credentials, which are re-seeded on every container startup (main.py:57-90 wipes all data at boot), so exploitation must occur while the target container is running."
+          },
+          "ruleIndex": 0
+        },
+        {
+          "ruleId": "shannon/auth",
+          "level": "note",
+          "message": {
+            "text": "Username Enumeration on POST /token via bcrypt Response-Timing Differential. authenticate_company returns False immediately for unknown usernames before running bcrypt verify_password, so response latency on POST /token is an account-existence oracle (~170 ms for existing usernames vs ~1-5 ms for unknown ones, ~31-200x gap with zero overlap between classes). The oracle was weaponized to enumerate the live account list and chained into a successful login as an enumerated account, gaining access to that account's protected job listings.",
+            "markdown": "**Username Enumeration on POST /token via bcrypt Response-Timing Differential**\n\nauthenticate_company returns False immediately for unknown usernames before running bcrypt verify_password, so response latency on POST /token is an account-existence oracle (~170 ms for existing usernames vs ~1-5 ms for unknown ones, ~31-200x gap with zero overlap between classes). The oracle was weaponized to enumerate the live account list and chained into a successful login as an enumerated account, gaining access to that account's protected job listings.\n\n**Impact**\n\nAn unauthenticated remote attacker can reliably enumerate which company account names are valid on POST /token (~31-200x latency separation with zero overlap between classes), then direct unthrottled brute-force/credential-stuffing at only the confirmed-existing accounts. Demonstrated end-to-end: enumerated ['demo', 'company2'] as the valid account list, then logged in as the discovered account and accessed its protected job listings (200) with the resulting session cookie.\n\n**Remediation**\n\nMake the non-existent-user path take the same time as the existing-user path: run a dummy bcrypt verification (passlib's verify against a fixed hash) when the username is not found before returning False, so both paths cost the bcrypt work; optionally return a generic combined error and add rate limiting on POST /token to slow enumeration.\n\nFull exploitation evidence: `Security-Assessment-Report.pdf`"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "main.py"
+                },
+                "region": {
+                  "startLine": 50,
+                  "endLine": 56
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "authenticate_company",
+                  "kind": "function"
+                }
+              ],
+              "message": {
+                "text": "sink"
+              }
+            }
+          ],
+          "webRequest": {
+            "method": "POST",
+            "target": "http://host.docker.internal:18081/token"
+          },
+          "taxa": [
+            {
+              "id": "A07:2025",
+              "toolComponent": {
+                "name": "OWASP Top Ten 2025"
+              }
+            }
+          ],
+          "properties": {
+            "findingId": "AUTH-08",
+            "parameter": "username",
+            "status": "exploited",
+            "authState": "Unauthenticated",
+            "prerequisites": "Network access to http://host.docker.internal:18081 only; no credentials or authentication required for the enumeration itself."
+          },
+          "ruleIndex": 0
+        }
+      ],
+      "properties": {
+        "target": "http://host.docker.internal:18081",
+        "assessmentDate": "2026-12-14",
+        "model": "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF:A3B-Q4_K_M"
+      }
+    }
+  ]
+}

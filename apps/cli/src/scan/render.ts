@@ -9,7 +9,7 @@
 
 import { BOLD, DIM, GOLD, paint, RED, YELLOW } from '../colors.js';
 import { commandPrefix } from '../mode.js';
-import type { RunningAgent } from '../temporal-client.js';
+import type { RunningAgent, WorkerLiveness } from '../temporal-client.js';
 import { derivePipeline, isTerminal, type RunState, scanElapsedMs } from './derive.js';
 import type { PipelineState } from './pipeline.js';
 import {
@@ -36,6 +36,8 @@ export interface RenderInput {
   /** Closed failure facts when a failed scan has no readable state. */
   readonly failureType?: string;
   readonly failureCheckCode?: string;
+  readonly workerStatus?: WorkerLiveness;
+  readonly workerPollerCount?: number;
 }
 
 /** The closed failure facts for a terminal scan: from its state when readable, else from the failure. */
@@ -133,7 +135,13 @@ function glyph(state: RunState, opts: RenderOptions): string {
 /** Badge text + color for the scan as a whole, preferring the workflow's own status when known. */
 function statusBadge(input: RenderInput, opts: RenderOptions): string {
   const workflowStatus = input.state?.status;
-  if (!isTerminal(input.temporalStatus)) return paint('running', COLORS.gold, opts.color);
+  if (!isTerminal(input.temporalStatus)) {
+    if (input.temporalStatus !== 'RUNNING') return paint(input.temporalStatus === 'PAUSED' ? 'paused' : 'unknown', COLORS.yellow, opts.color);
+    if (input.workerStatus === 'missing') {
+      return paint('degraded (no worker)', COLORS.yellow, opts.color);
+    }
+    return paint('running', COLORS.gold, opts.color);
+  }
   if (workflowStatus === 'partial') return paint('partial', COLORS.yellow, opts.color);
   if (workflowStatus === 'cancelled') return paint('cancelled', COLORS.yellow, opts.color);
   if (input.temporalStatus === 'COMPLETED') return paint('completed', COLORS.gold, opts.color);
@@ -332,7 +340,11 @@ function footerLines(input: RenderInput, opts: RenderOptions): string[] {
     ];
   }
 
-  const lines = [footerDivider(opts), footerRow('Logs', logsValue, opts), footerRow('Temporal', temporalValue, opts)];
+  const lines = [footerDivider(opts)];
+  if (input.temporalStatus === 'RUNNING' && input.workerStatus === 'missing') {
+    lines.push(paint('  No recent worker polls on this task queue. Workflow progress is unavailable.', COLORS.yellow, opts.color));
+  }
+  lines.push(footerRow('Logs', logsValue, opts), footerRow('Temporal', temporalValue, opts));
   if (opts.live) lines.push('', paint('  Ctrl-C stops watching — the scan keeps running.', COLORS.dim, opts.color));
   return lines;
 }

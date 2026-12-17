@@ -30,6 +30,11 @@ import { ConfinementError, compileRepositoryGlob, RepositoryConfinement } from '
 import { createCapellaRepositoryTools } from '../sast/capella/tools/repository-tools.js';
 import { PI_RETRY_SETTINGS } from './retry-settings.js';
 import { PI_THINKING_LEVEL } from './thinking-level.js';
+import {
+  createReadToolOutputTool,
+  createToolOutputSpillStore,
+  createToolOutputTruncationExtension,
+} from './tool-output-truncation.js';
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1_000;
 const DEFAULT_MAX_TURNS = 64;
@@ -63,6 +68,7 @@ export const TASK_FORMATION_TOOL_NAMES = Object.freeze([
   'find',
   'ls',
   'glob',
+  'read_tool_output',
   'submit_result',
 ] as const);
 
@@ -449,6 +455,8 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
       });
       throw failure;
     }
+    const spillStore = createToolOutputSpillStore();
+    const truncationExtension = createToolOutputTruncationExtension(spillStore);
     const controller = new AbortController();
     let termination: 'cancellation' | 'timeout' | 'turn-limit' | undefined;
     let session: AgentSession | undefined;
@@ -493,7 +501,8 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
         createTaskFormationSourceTools({ cwd: request.cwd, deniedPaths: request.deniedPaths }),
         controller.signal,
       );
-      const customTools = [...sourceTools, request.submitTool.tool];
+      const readToolOutputTool = createReadToolOutputTool(spillStore);
+      const customTools = [...sourceTools, readToolOutputTool, request.submitTool.tool];
       const toolNames = customTools.map((tool) => tool.name);
       if (!hasExactToolSet(toolNames)) {
         throw new TaskFormationExecutorError({
@@ -515,6 +524,7 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
         settingsManager,
         systemPrompt: `${request.systemPrompt}${request.submitTool.directive ?? ''}`,
         appendSystemPrompt: [],
+        extensionFactories: [truncationExtension],
         noExtensions: true,
         noSkills: true,
         noPromptTemplates: true,
@@ -651,6 +661,7 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
       } catch {
         executorLog('warn', { ...logContext, event: 'cleanup-failed' });
       }
+      await spillStore.dispose();
     }
   }
 

@@ -223,6 +223,19 @@ function renderResult(finding: AddFindingInput, ruleId: string, ruleCategory: st
   if (finding.auth_state) properties.authState = finding.auth_state;
   if (finding.prerequisites) properties.prerequisites = finding.prerequisites;
   if (finding.sast_source_location) properties.sastRuleId = finding.sast_source_location.rule_id;
+  if (finding.resolved_evidence_refs && finding.resolved_evidence_refs.length > 0) {
+    properties.evidenceRefs = finding.resolved_evidence_refs.map((ref) => ({
+      kind: ref.kind,
+      ...(ref.ref !== undefined && { ref: ref.ref }),
+      ...(ref.branch !== undefined && { branch: ref.branch }),
+      ...(ref.commit !== undefined && { commit: ref.commit }),
+      ...(ref.path !== undefined && { path: ref.path }),
+      ...(ref.source_id !== undefined && { sourceId: ref.source_id }),
+      startLine: ref.start_line,
+      endLine: ref.end_line,
+      ...(ref.label !== undefined && { label: ref.label }),
+    }));
+  }
 
   const owaspId = splitOwaspCategory(finding.owasp_category).id;
 

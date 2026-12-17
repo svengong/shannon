@@ -1,0 +1,35 @@
+<coverage_invariants>
+# Authentication coverage invariants (real-project hardening)
+
+These are the authentication weaknesses that white-box reviews of real applications most often
+miss because they live outside the login form. For EACH item below, either record a finding
+(pass it to the exploitation queue) or record it as a verified-safe control with the file:line
+that enforces it. "Not examined" is not an acceptable outcome — use `todo_write` to track each one.
+
+## 1) Session lifecycle beyond the cookie
+- **Rotation on login and privilege change:** after a successful login, is a fresh token
+  minted, or can a pre-login token be reused (session fixation)? Compare the token before/after, and inspect the frontend login/session utilities (cookie writes, local/session storage writes) for missing pre-login cookie clearing or client-side session fixation.
+- **Rotation on logout / password change:** confirm the server invalidates the token row; a
+  client-only cookie clear leaves stolen tokens replayable for the full TTL.
+- **TTL source:** find where the expiry is written and where it is *checked*. An expiry stored in
+  the DB but never compared in the auth path is a finding even though the column exists.
+
+## 2) Enumeration and offline-cost surfaces
+- Distinct error strings (`user does not have a password`, `invalid username`) or distinct
+  timings (bcrypt only on existing users) are enumeration findings — check the resolver, not the UI.
+- Password policy: confirm a server-side minimum length/complexity on every path that sets a
+  password (signup, wizard, reset, admin update), not only in client validation.
+
+## 3) Non-HTTP transports
+- WebSocket / SSE / subscription endpoints: does the upgrade authenticate the session, re-validate
+  the token after upgrade, and validate `Origin`? A WS transport that skips the HTTP auth
+  middleware is an authentication bypass even when the HTTP path is guarded.
+- Same-origin checks must be enforced server-side; an always-true `CheckOrigin` handler and
+  dev-mode CORS with credentials widen every cookie-borne attack.
+
+## 4) Share / invitation tokens
+- Token entropy, one-time use, revocation, and whether expiry is enforced on every consumer
+  (page, API, download route).
+- The share / invitation password check: is it throttled per token? An unthrottled password oracle
+  lets an attacker brute-force a share password and then read the shared resource.
+</coverage_invariants>

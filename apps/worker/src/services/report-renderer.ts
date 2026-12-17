@@ -14,10 +14,12 @@
 
 import { BRAND_LOCKUP } from '../branding.js';
 import type { AddFindingInput, AdditionalSection, StepItem, StructuredStep } from '../collectors/finding-collector.js';
+import { formatEvidenceRefCitation } from './evidence-ref-resolver.js';
 import type { VulnClass } from '../types/config.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
 import { classDisplayName, type PartialReason, type PartialReasonCode } from '../types/run-state.js';
 import { compareCategories, orderFindings } from './finding-order.js';
+import { formatSastSeverities, type SastSummary } from './sast-summary.js';
 
 // ============================================================================
 // TYPES
@@ -47,6 +49,11 @@ export interface ReportCoverage {
 export interface ReportData {
   readonly report_meta: ReportMeta;
   readonly findings: readonly AddFindingInput[];
+  /**
+   * Agentic SAST roll-up. Rendered as a separate, clearly-labelled section: those findings are
+   * neither verified by exploitation nor included in `report.sarif`.
+   */
+  readonly sast?: SastSummary;
   // Vuln classes whose pipeline failed and were not assessed this run. Rendered as an explicit
   // caveat so an un-assessed class is never presented as a clean result.
   readonly not_assessed?: readonly VulnClass[];
@@ -188,6 +195,13 @@ function renderFinding(finding: AddFindingInput, exploitEnabled: boolean): strin
   if (finding.prerequisites) {
     lines.push(`- **Prerequisites:** ${finding.prerequisites}`);
   }
+  if (finding.resolved_evidence_refs && finding.resolved_evidence_refs.length > 0) {
+    lines.push('- **Evidence References:**');
+    for (const ref of finding.resolved_evidence_refs) {
+      const citation = formatEvidenceRefCitation(ref);
+      lines.push(ref.label ? `  - \`${citation}\` — ${ref.label}` : `  - \`${citation}\``);
+    }
+  }
   lines.push('');
 
   // Overview
@@ -279,6 +293,24 @@ export function renderReport(data: ReportData): string {
     sections.push('');
     for (const limitation of coverage.limitations) {
       sections.push(`- ${limitation.message}`);
+    }
+    sections.push('');
+  }
+
+  const sast = data.sast;
+  if (sast !== undefined && sast.findingCount > 0) {
+    sections.push('## Static Analysis Scope');
+    sections.push('');
+    sections.push(
+      `Agentic SAST (${sast.status}, ${sast.completedStages} stages) recorded **${sast.findingCount}** result(s): ${formatSastSeverities(sast.severities)}.`,
+    );
+    sections.push('');
+    sections.push(
+      'These are static-analysis candidates. They are **not** part of the verified findings below and are **not** included in `report.sarif`: they were not confirmed by exploitation and were not merged into a vulnerability-class queue. Treat them as a starting list for a follow-up verification pass.',
+    );
+    if (sast.warnings.length > 0) {
+      sections.push('');
+      sections.push(`Static-analysis caveats: ${sast.warnings.join(' ')}`);
     }
     sections.push('');
   }

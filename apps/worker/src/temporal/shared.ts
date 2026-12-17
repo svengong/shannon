@@ -1,4 +1,5 @@
 import { defineQuery, defineSignal } from '@temporalio/workflow';
+import type { EntryStage, L0Subtask, VerificationMergeStrategy } from '@shannon/contracts';
 
 export type { AgentMetrics } from '../types/metrics.js';
 
@@ -112,7 +113,55 @@ export interface PipelineInput {
   authOnly?: boolean; // true stops the run after auth validation (no pentest, no report)
   validateModel?: boolean; // true stops the run after the preflight model checks (no pentest, no report)
   maxConcurrency?: number;
+  /** Dedicated Stage 1/2 lane session budget from `concurrency.max_lanes` (without serializing Capella). */
+  maxLanes?: number;
   agentTimeoutMs?: number;
+  /** Process-wide turn-level LLM request concurrency cap (GlobalLlmGate). */
+  globalLlmConcurrency?: number;
+  /** Host-driven parallel task pool cap for pre-recon. */
+  preReconConcurrency?: number;
+  /** Host-driven parallel task pool cap for recon. */
+  reconConcurrency?: number;
+  /** Capella triage shard concurrency; default CAPELLA_TRIAGE_CONCURRENCY when unset. */
+  capellaTriageWorkers?: number;
+  /** Capella audit shard concurrency; default CAPELLA_AUDIT_CONCURRENCY when unset. */
+  capellaAuditWorkers?: number;
+  /** Capella review shard sessions; default CAPELLA_REVIEW_CONCURRENCY when unset. */
+  capellaReviewWorkers?: number;
+  /** Capella critic shard sessions; default CAPELLA_VERDICT_DEFAULT_CONCURRENCY when unset. */
+  capellaCriticWorkers?: number;
+  /** Capella confirm shard sessions; default CAPELLA_VERDICT_DEFAULT_CONCURRENCY when unset. */
+  capellaConfirmWorkers?: number;
+  /** Capella calibrate shard sessions; default CAPELLA_VERDICT_DEFAULT_CONCURRENCY when unset. */
+  capellaCalibrateWorkers?: number;
+  /** Instances each class lane's exploit stage is split into; 1 = single session per class. */
+  laneInstances?: number;
+  /** Optional Phase 3 targeted entry stage (default runs full L0..L4 pipeline). */
+  entryStage?: EntryStage;
+  /** Optional Phase 3 inclusive stop stage (when unset, continues through L4 unless triggerL4After is false). */
+  stopAfterStage?: EntryStage;
+  /** Debug branch identifier associated with this workflow execution. */
+  branchId?: string;
+  /** Optional class allowlist for single-stage/subset L1/L2/L3 execution. */
+  targetClasses?: readonly ReconciliationClass[];
+  /** Optional per-class target ID filter for subset verification at L3. */
+  targetIdsByClass?: Partial<Record<ReconciliationClass, readonly string[]>>;
+  /** Merge behavior when re-verifying a subset (`upsert_selected_ids` preserves untouched results). */
+  mergeStrategy?: VerificationMergeStrategy;
+  /** Optional subset of L0 sub-tasks (`pre-recon`, `recon`). */
+  l0Subtasks?: readonly L0Subtask[];
+  /** Override whether L1 includes Capella child workflow execution. */
+  includeCapella?: boolean;
+  /** Override whether L2 consumes pre-existing Capella SARIF when present. */
+  useCapellaSarif?: boolean;
+  /** Pre-verified existing Capella SARIF ref detected before entering L2+. */
+  existingCapellaSarif?: SarifRef;
+  /** Existing classes with exploit collectors detected before entering L4 directly. */
+  existingExploitClasses?: readonly ReconciliationClass[];
+  /** Skip preflight validation / cyber-access / auth-validation when entering offline/targeted stages. */
+  skipPreflight?: boolean;
+  /** When false during targeted L3 runs, skip L4 report synthesis afterwards. */
+  triggerL4After?: boolean;
 }
 
 /** What `loadResumeState` reconstructs from a prior workspace: independently verified, never assumed from session.json alone. */
@@ -120,6 +169,7 @@ export interface ResumeState {
   workspaceName: string;
   originalUrl: string;
   completedAgents: string[];
+  skippedAgents?: string[];
   checkpointHash: string;
   originalWorkflowId: string;
   expectedAgents: string[];
@@ -127,6 +177,8 @@ export interface ResumeState {
   exploit: boolean;
   reportProgress?: ReportProgress;
   miscellaneousOutcome?: MiscellaneousOutcome;
+  /** True when `.shannon/lane-private/` exists on disk and should be cleaned on a clean resume. */
+  lanePrivateExists?: boolean;
 }
 
 /** The narrow view of the durable scan-state record the workflow needs to keep its own queryable state in sync. */

@@ -8,6 +8,7 @@
     "./types": "./dist/types/index.js",
     "./types/config": "./dist/types/config.js",
     "./types/agents": "./dist/types/agents.js",
+    "./types/run-limits": "./dist/types/run-limits.js",
     "./pipeline": "./dist/temporal/pipeline.js",
     "./activities": "./dist/temporal/activities.js",
     "./temporal/reconcile-activity-types": "./dist/temporal/reconcile-activity-types.js",
@@ -16,6 +17,14 @@
     "./services/renumber-core": "./dist/services/renumber-core.js",
     "./services/compaction-core": "./dist/services/compaction-core.js",
     "./services/finding-order": "./dist/services/finding-order.js",
+    "./services/prompt-overrides": "./dist/services/prompt-overrides.js",
+    "./services/prompt-registry": "./dist/services/prompt-registry.js",
+    "./services/branch-manager": "./dist/services/branch-manager.js",
+    "./layers/l0-recon": "./dist/layers/l0-recon/index.js",
+    "./layers/l1-discovery": "./dist/layers/l1-discovery/index.js",
+    "./layers/l2-queue": "./dist/layers/l2-queue/index.js",
+    "./layers/l3-verification": "./dist/layers/l3-verification/index.js",
+    "./layers/l4-reporting": "./dist/layers/l4-reporting/index.js",
     "./ai/structured-generation": "./dist/ai/structured-generation.js",
     "./ai/pi/source-jail": "./dist/ai/pi/source-jail.js",
     "./ai/reconciliation/contracts": "./dist/ai/reconciliation/contracts.js",
@@ -39,6 +48,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@shannon/contracts": "workspace:*",
     "@earendil-works/pi-agent-core": "^1.5.0",
     "@earendil-works/pi-ai": "^1.5.0",
     "@earendil-works/pi-coding-agent": "^1.5.0",
@@ -52,7 +62,9 @@
     "dotenv": "^16.4.5",
     "handlebars": "^4.7.9",
     "js-yaml": "^4.1.0",
+    "tree-sitter-wasms": "0.1.13",
     "typebox": "1.1.38",
+    "web-tree-sitter": "0.22.6",
     "zx": "^8.0.0"
   },
   "devDependencies": {

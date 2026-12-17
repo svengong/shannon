@@ -1,0 +1,51 @@
+# Shannon config for the Photoview 2.4.0 validation target.
+# Mirrors the setup in docs/shannon-xbow-aikido-benchmark.md, adapted to
+# this local sqlite deployment on http://host.docker.internal:4800.
+
+description: "Photoview 2.4.0 (Go/Gin GraphQL backend + React UI) served by a single Docker container on host port 4800. SQLite database, sample PNG media in /photos. Deliberately unpatched 2.4.0 release used as a pentest validation target; the upstream project has since fixed several issues."
+
+# Run static analysis first; it feeds findings into the exploitation phase.
+agentic_sast:
+  enabled: "true"
+
+exploit: "true"
+
+report:
+  sarif: "true"
+  min_severity: low
+  min_confidence: low
+
+rules:
+  avoid:
+    # Vendored / generated / test surface — not production code paths.
+    - description: "Generated GraphQL bindings"
+      type: code_path
+      value: "api/graphql/generated.go"
+    - description: "Test fixtures and specs"
+      type: code_path
+      value: "**/*_test.go"
+  focus:
+    - description: "HTTP route handlers including the album download route"
+      type: code_path
+      value: "api/routes/*.go"
+    - description: "GraphQL resolvers"
+      type: code_path
+      value: "api/graphql/resolvers/*.go"
+    - description: "Authentication and authorization middleware"
+      type: code_path
+      value: "api/graphql/auth/**"
+
+authentication:
+  login_type: form
+  login_url: "http://host.docker.internal:4800/login"
+  credentials:
+    username: "admin"
+    password: "PhotoviewAdmin!2026"
+  login_flow:
+    - "Go to http://host.docker.internal:4800/login"
+    - "Type $username into the Username field"
+    - "Type $password into the Password field"
+    - "Click the Sign in button"
+  success_condition:
+    type: url_contains
+    value: "/timeline"

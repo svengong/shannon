@@ -4,11 +4,11 @@
     "build": {
       "dependsOn": ["^build"],
       "outputs": ["dist/**"],
-      "inputs": ["src/**/*.ts", "tsconfig.json", "package.json"]
+      "inputs": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.css", "index.html", "vite.config.ts", "tsconfig.json", "package.json"]
     },
     "check": {
       "dependsOn": ["^build"],
-      "inputs": ["src/**/*.ts", "tsconfig.json"]
+      "inputs": ["src/**/*.ts", "src/**/*.tsx", "tsconfig.json"]
     },
     "clean": {
       "cache": false

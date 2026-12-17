@@ -644,12 +644,59 @@ export interface ReconCollector {
   getCallStatus(): ReconCallStatus;
 }
 
-export function createReconCollector(): ReconCollector {
+export interface ReconCollectorOptions {
+  readonly mergeInjectionSources?: boolean;
+  readonly mergeEndpoints?: boolean;
+}
+
+function isWeakEndpointField(value: string): boolean {
+  const trimmed = value.trim().toLowerCase();
+  return (
+    trimmed === '' ||
+    trimmed === 'unknown' ||
+    trimmed === 'none' ||
+    trimmed === 'n/a' ||
+    trimmed === 'tbd' ||
+    trimmed === 'unverified'
+  );
+}
+
+function mergeEndpointRecords(existing: Endpoint, incoming: Endpoint): Endpoint {
+  const mergedObjectIds = [...new Set([...existing.object_id_parameters, ...incoming.object_id_parameters])];
+  const pickStronger = (cur: string, next: string): string => {
+    if (isWeakEndpointField(cur) && !isWeakEndpointField(next)) return next;
+    return cur;
+  };
+  const pickCodePointer = (cur: string, next: string): string => {
+    const curHasLine = /:\d+/.test(cur);
+    const nextHasLine = /:\d+/.test(next);
+    if (!curHasLine && nextHasLine && !isWeakEndpointField(next)) return next;
+    return pickStronger(cur, next);
+  };
+  const mergedDescription =
+    incoming.description.trim().length > existing.description.trim().length && !isWeakEndpointField(incoming.description)
+      ? incoming.description
+      : existing.description;
+
+  return {
+    method: existing.method,
+    path: existing.path,
+    required_role: pickStronger(existing.required_role, incoming.required_role),
+    object_id_parameters: mergedObjectIds,
+    authorization_mechanism: pickStronger(existing.authorization_mechanism, incoming.authorization_mechanism),
+    description: mergedDescription,
+    code_pointer: pickCodePointer(existing.code_pointer, incoming.code_pointer),
+  };
+}
+
+export function createReconCollector(options: ReconCollectorOptions = {}): ReconCollector {
   const state: ReconState = {};
+  const allowEndpointMerge = options.mergeEndpoints ?? options.mergeInjectionSources === true;
 
   const endpoints: Endpoint[] = [];
-  const seenEndpointKeys = new Set<string>();
+  const endpointIndexByKey = new Map<string, number>();
   let addEndpointsCalls = 0;
+  let injectionSourcesCalls = 0;
 
   function alreadyCalled(toolName: ReconOneShotToolName) {
     return errorResult(
@@ -722,20 +769,29 @@ export function createReconCollector(): ReconCollector {
       // as a no-op rather than rejected as a DuplicateError.
       addEndpointsCalls += 1;
       const added: string[] = [];
+      const merged: string[] = [];
       const skipped: string[] = [];
       for (const ep of input.endpoints) {
-        const key = endpointKey(ep.method, ep.path);
-        if (seenEndpointKeys.has(key)) {
-          skipped.push(key);
+        const cleaned = cleanInput(EndpointSchema, ep);
+        const key = endpointKey(cleaned.method, cleaned.path);
+        const existingIndex = endpointIndexByKey.get(key);
+        if (existingIndex !== undefined) {
+          if (allowEndpointMerge && endpoints[existingIndex]) {
+            endpoints[existingIndex] = mergeEndpointRecords(endpoints[existingIndex], cleaned);
+            merged.push(key);
+          } else {
+            skipped.push(key);
+          }
           continue;
         }
-        seenEndpointKeys.add(key);
-        endpoints.push(cleanInput(EndpointSchema, ep));
+        endpointIndexByKey.set(key, endpoints.length);
+        endpoints.push(cleaned);
         added.push(key);
       }
       return successResult({
         set: 'add_endpoints',
         added: added.length,
+        ...(merged.length > 0 && { merged: merged.length }),
         duplicates_skipped: skipped,
         total_accumulated: endpoints.length,
       });
@@ -806,20 +862,78 @@ export function createReconCollector(): ReconCollector {
     },
   });
 
+  const canonicalSinkKey = (ref: SinkRef): string =>
+    `${ref.location.trim()}\0${ref.sink_function.trim()}\0${(ref.notes ?? '').trim()}`;
+
+  const mergeSinkRefs = (
+    existing: readonly SinkRef[],
+    incoming: readonly SinkRef[],
+  ): SinkRef[] => {
+    const out: SinkRef[] = [];
+    const seen = new Set<string>();
+    for (const ref of [...existing, ...incoming]) {
+      const key = canonicalSinkKey(ref);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(ref);
+    }
+    return out;
+  };
+
+  const hasAnySinks = (sources: Omit<InjectionSourcesInput, 'applicable'>): boolean =>
+    sources.command_injection.length > 0 ||
+    sources.sql_injection.length > 0 ||
+    sources.lfi_rfi.length > 0 ||
+    sources.path_traversal.length > 0 ||
+    sources.ssti.length > 0 ||
+    sources.deserialization.length > 0;
+
   const setInjectionSources = defineTool({
     name: 'set_injection_sources',
     label: 'Set Injection Sources',
-    description:
-      'Record discovered injection sources grouped by vulnerability class. Call exactly once before ' +
-      'terminating. If the application has no network-accessible code paths to dangerous sinks, set ' +
-      'applicable=false; otherwise populate each category array (empty arrays mean "scanned, no sources ' +
-      'of this kind"). Becomes Section 9 of the rendered deliverable. Drives the vuln-injection agent\'s ' +
-      'todos downstream. Duplicate calls are rejected.',
+    description: options.mergeInjectionSources
+      ? 'Record discovered injection sources grouped by vulnerability class. Call once for your ' +
+        'assigned classes before terminating. If no network-accessible code paths reach dangerous sinks ' +
+        'in your assigned categories, set applicable=false and leave arrays empty. Becomes Section 9 of the rendered deliverable.'
+      : 'Record discovered injection sources grouped by vulnerability class. Call exactly once before ' +
+        'terminating. If the application has no network-accessible code paths to dangerous sinks, set ' +
+        'applicable=false; otherwise populate each category array (empty arrays mean "scanned, no sources ' +
+        'of this kind"). Becomes Section 9 of the rendered deliverable. Drives the vuln-injection agent\'s ' +
+        'todos downstream. Duplicate calls are rejected.',
     parameters: InjectionSourcesInputSchema,
     async execute(_toolCallId, input) {
-      if (state.injection_sources) return alreadyCalled('set_injection_sources');
-      state.injection_sources = cleanInput(InjectionSourcesInputSchema, input);
-      return successResult({ set: 'set_injection_sources' });
+      const rawCleaned = cleanInput(InjectionSourcesInputSchema, input);
+      const dedupedPayload: InjectionSourcesInput = {
+        applicable: rawCleaned.applicable || hasAnySinks(rawCleaned),
+        command_injection: mergeSinkRefs([], rawCleaned.command_injection),
+        sql_injection: mergeSinkRefs([], rawCleaned.sql_injection),
+        lfi_rfi: mergeSinkRefs([], rawCleaned.lfi_rfi),
+        path_traversal: mergeSinkRefs([], rawCleaned.path_traversal),
+        ssti: mergeSinkRefs([], rawCleaned.ssti),
+        deserialization: mergeSinkRefs([], rawCleaned.deserialization),
+      };
+      if (!state.injection_sources) {
+        injectionSourcesCalls += 1;
+        state.injection_sources = dedupedPayload;
+        return successResult({ set: 'set_injection_sources', calls: injectionSourcesCalls });
+      }
+      if (!options.mergeInjectionSources) {
+        return alreadyCalled('set_injection_sources');
+      }
+      injectionSourcesCalls += 1;
+      const mergedCategories = {
+        command_injection: mergeSinkRefs(state.injection_sources.command_injection, dedupedPayload.command_injection),
+        sql_injection: mergeSinkRefs(state.injection_sources.sql_injection, dedupedPayload.sql_injection),
+        lfi_rfi: mergeSinkRefs(state.injection_sources.lfi_rfi, dedupedPayload.lfi_rfi),
+        path_traversal: mergeSinkRefs(state.injection_sources.path_traversal, dedupedPayload.path_traversal),
+        ssti: mergeSinkRefs(state.injection_sources.ssti, dedupedPayload.ssti),
+        deserialization: mergeSinkRefs(state.injection_sources.deserialization, dedupedPayload.deserialization),
+      };
+      state.injection_sources = {
+        applicable: state.injection_sources.applicable || dedupedPayload.applicable || hasAnySinks(mergedCategories),
+        ...mergedCategories,
+      };
+      return successResult({ set: 'set_injection_sources', merged: true, calls: injectionSourcesCalls });
     },
   });
 

@@ -15,35 +15,37 @@
  * Used by classifyErrorForTemporal for code-based classification (preferred)
  * with string matching as fallback for external errors.
  */
-export enum ErrorCode {
-  // Config errors (PentestErrorType: 'config')
-  CONFIG_NOT_FOUND = 'CONFIG_NOT_FOUND',
-  CONFIG_VALIDATION_FAILED = 'CONFIG_VALIDATION_FAILED',
-  CONFIG_PARSE_ERROR = 'CONFIG_PARSE_ERROR',
+/**
+ * Error codes, as a frozen value object rather than a TypeScript `enum`.
+ *
+ * The values are identical to the enum this replaces — `ErrorCode.X` reads the same at every call
+ * site — but an enum cannot be erased by `node --test`'s type stripping, so every module that
+ * imported one was unloadable by the test runner. That made the audit layer (metrics, session
+ * state, actor projection) untestable, which is how a lane double-counting bug survived review.
+ * A const object is plain data: same runtime shape (`Object.values` still lists the codes), same
+ * literal types, and now loadable.
+ */
+export const ErrorCode = {
+  CONFIG_NOT_FOUND: 'CONFIG_NOT_FOUND',
+  CONFIG_VALIDATION_FAILED: 'CONFIG_VALIDATION_FAILED',
+  CONFIG_PARSE_ERROR: 'CONFIG_PARSE_ERROR',
+  AGENT_EXECUTION_FAILED: 'AGENT_EXECUTION_FAILED',
+  OUTPUT_VALIDATION_FAILED: 'OUTPUT_VALIDATION_FAILED',
+  GIT_CHECKPOINT_FAILED: 'GIT_CHECKPOINT_FAILED',
+  GIT_ROLLBACK_FAILED: 'GIT_ROLLBACK_FAILED',
+  PROMPT_LOAD_FAILED: 'PROMPT_LOAD_FAILED',
+  DELIVERABLE_NOT_FOUND: 'DELIVERABLE_NOT_FOUND',
+  REPO_NOT_FOUND: 'REPO_NOT_FOUND',
+  TARGET_UNREACHABLE: 'TARGET_UNREACHABLE',
+  AUTH_FAILED: 'AUTH_FAILED',
+  AUTH_LOGIN_FAILED: 'AUTH_LOGIN_FAILED',
+  MODEL_NOT_FOUND: 'MODEL_NOT_FOUND',
+  MODEL_CONFIG_INVALID: 'MODEL_CONFIG_INVALID',
+  PROVIDER_CYBER_ACCESS_REQUIRED: 'PROVIDER_CYBER_ACCESS_REQUIRED',
+} as const;
 
-  // Agent execution errors (PentestErrorType: 'validation')
-  AGENT_EXECUTION_FAILED = 'AGENT_EXECUTION_FAILED',
-  OUTPUT_VALIDATION_FAILED = 'OUTPUT_VALIDATION_FAILED',
-
-  // Git errors (PentestErrorType: 'filesystem')
-  GIT_CHECKPOINT_FAILED = 'GIT_CHECKPOINT_FAILED',
-  GIT_ROLLBACK_FAILED = 'GIT_ROLLBACK_FAILED',
-
-  // Prompt errors (PentestErrorType: 'prompt')
-  PROMPT_LOAD_FAILED = 'PROMPT_LOAD_FAILED',
-
-  // Validation errors (PentestErrorType: 'validation')
-  DELIVERABLE_NOT_FOUND = 'DELIVERABLE_NOT_FOUND',
-
-  // Preflight validation errors
-  REPO_NOT_FOUND = 'REPO_NOT_FOUND',
-  TARGET_UNREACHABLE = 'TARGET_UNREACHABLE',
-  AUTH_FAILED = 'AUTH_FAILED',
-  AUTH_LOGIN_FAILED = 'AUTH_LOGIN_FAILED',
-  MODEL_NOT_FOUND = 'MODEL_NOT_FOUND',
-  MODEL_CONFIG_INVALID = 'MODEL_CONFIG_INVALID',
-  PROVIDER_CYBER_ACCESS_REQUIRED = 'PROVIDER_CYBER_ACCESS_REQUIRED',
-}
+/** One error code. Same name as the object, so `ErrorCode` still works as a type. */
+export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 
 export type PentestErrorType = 'config' | 'network' | 'prompt' | 'filesystem' | 'validation' | 'unknown';
 

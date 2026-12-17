@@ -10,6 +10,7 @@ import type { AgenticSastReduction, CapellaFailurePoint } from '../ai/sast/types
 import type { AgentName } from './agents.js';
 import { ALL_VULN_CLASSES, type VulnClass } from './config.js';
 import type { ReconciliationClass } from './reconciliation.js';
+import { CAPELLA_VERDICT_CONCURRENCY_LIMIT } from './run-limits.js';
 
 export const DURABLE_SCAN_STATE_SCHEMA_VERSION = 1 as const;
 
@@ -128,6 +129,7 @@ export interface PartialReason {
   readonly affectedTriageBatchCount?: number;
   readonly auditUnitCount?: number;
   readonly salvagedAuditSessionCount?: number;
+  readonly failedAuditUnitCount?: number;
   readonly survivorCount?: number;
   readonly unreadableCount?: number;
   readonly salvagedTurnLimitCount?: number;
@@ -313,18 +315,33 @@ export function isPartialReason(value: unknown): value is PartialReason {
       );
     }
     if (value.stage === 'research') {
+      const hasFailed = value.failedAuditUnitCount !== undefined;
+      const expectedKeys = hasFailed
+        ? [
+            'code',
+            'stage',
+            'reductionReason',
+            'triageConsideredCount',
+            'triageClassifiedCount',
+            'triageOmittedCount',
+            'affectedTriageBatchCount',
+            'auditUnitCount',
+            'salvagedAuditSessionCount',
+            'failedAuditUnitCount',
+          ]
+        : [
+            'code',
+            'stage',
+            'reductionReason',
+            'triageConsideredCount',
+            'triageClassifiedCount',
+            'triageOmittedCount',
+            'affectedTriageBatchCount',
+            'auditUnitCount',
+            'salvagedAuditSessionCount',
+          ];
       return (
-        hasExactKeys(value, [
-          'code',
-          'stage',
-          'reductionReason',
-          'triageConsideredCount',
-          'triageClassifiedCount',
-          'triageOmittedCount',
-          'affectedTriageBatchCount',
-          'auditUnitCount',
-          'salvagedAuditSessionCount',
-        ]) &&
+        hasExactKeys(value, expectedKeys) &&
         value.reductionReason === 'incomplete_research' &&
         countsAreBounded(value, [
           'triageConsideredCount',
@@ -334,9 +351,16 @@ export function isPartialReason(value: unknown): value is PartialReason {
           'auditUnitCount',
           'salvagedAuditSessionCount',
         ]) &&
+        (!hasFailed ||
+          (countsAreBounded(value, ['failedAuditUnitCount']) &&
+            Number(value.failedAuditUnitCount) >= 1 &&
+            Number(value.failedAuditUnitCount) <= Number(value.auditUnitCount))) &&
         Number(value.triageClassifiedCount) + Number(value.triageOmittedCount) ===
           Number(value.triageConsideredCount) &&
-        Number(value.triageOmittedCount) + Number(value.salvagedAuditSessionCount) >= 1
+        Number(value.triageOmittedCount) +
+          Number(value.salvagedAuditSessionCount) +
+          (hasFailed ? Number(value.failedAuditUnitCount) : 0) >=
+          1
       );
     }
     if (value.stage === 'dedupe') {
@@ -358,6 +382,10 @@ export function isPartialReason(value: unknown): value is PartialReason {
     }
     if (['review', 'critic', 'confirm', 'calibrate'].includes(String(value.stage))) {
       const expectedReason = `incomplete_${String(value.stage)}`;
+      const maxSalvagedTurnLimit = Math.max(
+        CAPELLA_VERDICT_CONCURRENCY_LIMIT * 2,
+        Number(value.consideredCount) * 2,
+      );
       const countFields = [
         'consideredCount',
         'gradedCount',
@@ -374,9 +402,12 @@ export function isPartialReason(value: unknown): value is PartialReason {
         isBoundedPartialReasonCount(value.quarantinedCount) &&
         Number(value.quarantinedCount) <= Number(value.missingCount)
       ) {
-        return verdictReductionIsValid(value, expectedReason, countFields);
+        return verdictReductionIsValid(value, expectedReason, countFields, maxSalvagedTurnLimit);
       }
-      return hasExactKeys(value, requiredKeys) && verdictReductionIsValid(value, expectedReason, countFields);
+      return (
+        hasExactKeys(value, requiredKeys) &&
+        verdictReductionIsValid(value, expectedReason, countFields, maxSalvagedTurnLimit)
+      );
     }
     return false;
   }
@@ -395,12 +426,13 @@ function verdictReductionIsValid(
   value: Record<string, unknown>,
   expectedReason: string,
   countFields: readonly string[],
+  maxSalvagedTurnLimit: number = 2,
 ): boolean {
   return (
     value.reductionReason === expectedReason &&
     countsAreBounded(value, countFields) &&
     Number(value.missingCount) <= Number(value.consideredCount) &&
-    Number(value.salvagedTurnLimitCount) <= 2 &&
+    Number(value.salvagedTurnLimitCount) <= maxSalvagedTurnLimit &&
     Number(value.missingCount) + Number(value.unreadableCount) + Number(value.salvagedTurnLimitCount) >= 1
   );
 }
@@ -594,6 +626,7 @@ function safeMessageFor(reason: PartialReason): string {
       reason.triageConsideredCount,
       reason.triageOmittedCount,
       reason.salvagedAuditSessionCount,
+      reason.failedAuditUnitCount ?? 0,
     );
   }
   if (
@@ -642,6 +675,7 @@ function renderIncompleteResearchReduction(
   consideredCount: number,
   omittedCount: number,
   salvagedAuditSessionCount: number,
+  failedAuditUnitCount = 0,
 ): string {
   const fileLabel = consideredCount === 1 ? 'file' : 'files';
   const triageClause =
@@ -652,7 +686,11 @@ function renderIncompleteResearchReduction(
     salvagedAuditSessionCount === 0
       ? ''
       : ` ${String(salvagedAuditSessionCount)} deep-audit session${salvagedAuditSessionCount === 1 ? '' : 's'} preserved accepted work after reaching the turn limit.`;
-  return `Agentic SAST reviewed ${String(consideredCount)} planned ${fileLabel} during research. ${triageClause}${salvagedClause} The scan continued with reduced static-analysis coverage.`;
+  const failedAuditClause =
+    failedAuditUnitCount === 0
+      ? ''
+      : ` ${String(failedAuditUnitCount)} deep-audit unit${failedAuditUnitCount === 1 ? '' : 's'} failed on the final attempt while preserving remaining shards.`;
+  return `The Agentic SAST research plan included ${String(consideredCount)} ${fileLabel}. ${triageClause}${salvagedClause}${failedAuditClause} The scan continued with reduced static-analysis coverage.`;
 }
 
 /**
@@ -671,7 +709,7 @@ export function reductionIsTolerable(reduction: AgenticSastReduction): boolean {
     case 'invalid_investigations':
       return true;
     case 'incomplete_research':
-      return reduction.triageOmittedCount === 0;
+      return reduction.triageOmittedCount === 0 && (reduction.failedAuditUnitCount ?? 0) === 0;
     case 'incomplete_dedupe':
       return reduction.unreadableCount === 0;
     case 'incomplete_review':
@@ -854,6 +892,7 @@ export interface DurableScanState {
   readonly exploit: boolean;
   readonly participating_classes: readonly ReconciliationClass[];
   readonly expected_agents: readonly AgentName[];
+  readonly skipped_agents?: readonly AgentName[];
   readonly miscellaneous_outcome?: MiscellaneousOutcome;
   readonly report?: ReportProgress;
 }
@@ -903,7 +942,7 @@ function hasExactKeys(
   return required.every((key) => Object.hasOwn(value, key)) && keys.every((key) => allowed.has(key));
 }
 
-function isCommitHash(value: unknown): value is string {
+export function isCommitHash(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value);
 }
 
@@ -1038,7 +1077,7 @@ export function isDurableScanState(value: unknown): value is DurableScanState {
     !hasExactKeys(
       value,
       ['schema_version', 'exploit', 'participating_classes', 'expected_agents'],
-      ['miscellaneous_outcome', 'report'],
+      ['skipped_agents', 'miscellaneous_outcome', 'report'],
     ) ||
     value.schema_version !== DURABLE_SCAN_STATE_SCHEMA_VERSION ||
     typeof value.exploit !== 'boolean' ||
@@ -1046,6 +1085,19 @@ export function isDurableScanState(value: unknown): value is DurableScanState {
     !isExpectedAgentSet(value.expected_agents, value.exploit)
   ) {
     return false;
+  }
+
+  if (value.skipped_agents !== undefined) {
+    if (!Array.isArray(value.skipped_agents)) return false;
+    const seenSkipped = new Set<string>();
+    const expectedSet = new Set<string>(value.expected_agents as readonly string[]);
+    for (const skipped of value.skipped_agents) {
+      if (typeof skipped !== 'string' || !skipped.endsWith('-exploit') || !expectedSet.has(skipped)) {
+        return false;
+      }
+      if (seenSkipped.has(skipped)) return false;
+      seenSkipped.add(skipped);
+    }
   }
 
   // The miscellaneous class's participation, its recorded outcome, and its exploit agent's
@@ -1100,6 +1152,19 @@ export function admitMiscellaneousParticipation(state: DurableScanState): Durabl
  */
 export function miscellaneousLaneIsSettled(outcome: MiscellaneousOutcome | undefined): boolean {
   return outcome === 'completed' || outcome === 'not_actionable' || outcome === 'exploitation_disabled';
+}
+
+/** Record a skipped exploit agent (whose queue was empty) durably so resumes do not re-enter it. */
+export function recordSkippedAgent(state: DurableScanState, agentName: AgentName): DurableScanState {
+  if (!agentName.endsWith('-exploit') || !state.expected_agents.includes(agentName)) {
+    throw new RunStateError('DurableStateConflictError', 'skipped-agent-not-expected-exploit');
+  }
+  const current = state.skipped_agents ?? [];
+  if (current.includes(agentName)) return state;
+  return {
+    ...state,
+    skipped_agents: [...current, agentName],
+  };
 }
 
 /** Persist a `miscellaneous` queue outcome; expected admission is append-only and idempotent. */

@@ -6,6 +6,12 @@
 
 import { resolve } from 'node:path';
 import { Type } from 'typebox';
+import {
+  CodemapIntegrityError,
+  loadCodemapPromptContext,
+  loadVerifiedCodemapManifest,
+  readVerifiedCodemapArtifact,
+} from '../../../../services/codemap/index.js';
 import type { AgenticSastResearchReduction } from '../../types.js';
 import {
   addUsage,
@@ -13,14 +19,16 @@ import {
   loadArtifactRef,
   loadCompletedArtifact,
   publishCheckpointArtifact,
+  sha256Bytes,
   stableJson,
 } from '../artifacts.js';
 import { createFindingCollector } from '../collectors.js';
 import type { CapellaFinding } from '../finding-types.js';
 import { buildCodePathScopeSnippet, buildResearchAssignment, RESEARCH_TOOLS, TRIAGE_TOOLS } from '../prompt-context.js';
-import { createCapellaPromptLoader } from '../prompt-loader.js';
+import { createCapellaPromptLoader, DEFAULT_CAPELLA_SYSTEM_PROMPTS } from '../prompt-loader.js';
 import { type Investigation, TRIAGE_SCHEMA, type TriageResult } from '../schemas.js';
 import { createCapellaSessionNamer } from '../session-label.js';
+import { shardFailureKind } from '../shard-failures.js';
 import {
   CAPELLA_AUDIT_CONCURRENCY,
   CAPELLA_TRIAGE_CONCURRENCY,
@@ -34,8 +42,10 @@ import {
 } from '../types.js';
 import { isArchitectureValue, isFindingSetValue, isPlanValue, isResearchValue, isTriageResult } from '../validation.js';
 import {
+  aggregateShardFailure,
   artifactLineage,
   completeStage,
+  effectiveSessionTimeoutMs,
   maybeReuseStage,
   publishRawFindingAssets,
   resolveStageIdentity,
@@ -46,6 +56,8 @@ import {
 const AUDIT_MAX_TURNS = 200;
 const TRIAGE_MAX_TURNS = 100;
 const TRIAGE_REPAIR_POLICY_VERSION = 1;
+const TRIAGE_BATCH_SCHEME = 2;
+const TRIAGE_MAX_BATCH_FILES = 20;
 
 interface TriageCheckpoint {
   readonly batchId: string;
@@ -60,11 +72,6 @@ interface AuditCheckpoint {
   readonly salvagedTurnLimit: boolean;
 }
 
-interface ResearchConcurrency {
-  readonly triage: number;
-  readonly audit: number;
-}
-
 interface PoolItemResult<T> {
   readonly value: T;
   readonly reused: boolean;
@@ -75,7 +82,7 @@ interface PoolSuccess<T> {
   readonly value: T;
 }
 
-interface PoolFailure {
+export interface PoolFailure {
   readonly status: 'failed';
   readonly error: unknown;
 }
@@ -128,11 +135,11 @@ function compareText(left: string, right: string): number {
 
 function batchFiles(files: readonly string[]): string[][] {
   if (files.length === 0) return [];
-  // At most one batch per triage worker. Batch membership feeds the checkpoint
-  // fingerprints, so for a given file set and concurrency the batches are stable.
-  const size = Math.max(1, Math.ceil(files.length / CAPELLA_TRIAGE_CONCURRENCY));
+  const sorted = [...files].sort(compareText);
   const batches: string[][] = [];
-  for (let index = 0; index < files.length; index += size) batches.push(files.slice(index, index + size));
+  for (let index = 0; index < sorted.length; index += TRIAGE_MAX_BATCH_FILES) {
+    batches.push(sorted.slice(index, index + TRIAGE_MAX_BATCH_FILES));
+  }
   return batches;
 }
 
@@ -145,19 +152,15 @@ function missingAssignedFiles(
 }
 
 /**
- * Fingerprint for the research stage. Concurrency is a real input: triage batch
- * membership derives from it, so a different concurrency yields different checkpoint
- * fingerprints and must invalidate the stage artifact rather than half-reuse it.
+ * Concurrency-independent fingerprint for the research stage so resizing worker pools
+ * preserves valid triage and audit checkpoints.
  */
 export function buildResearchFingerprint(
   runInputFingerprint: string,
   renderedPromptsSha256: string,
   architectureLineage: Record<string, string>,
   planLineage: Record<string, string>,
-  concurrency: ResearchConcurrency = {
-    triage: CAPELLA_TRIAGE_CONCURRENCY,
-    audit: CAPELLA_AUDIT_CONCURRENCY,
-  },
+  codemapRef?: { readonly dirPath: string; readonly manifestSha256: string },
 ): string {
   return buildFingerprint({
     stage: 'research',
@@ -165,9 +168,58 @@ export function buildResearchFingerprint(
     renderedPromptsSha256,
     architecture: architectureLineage,
     plan: planLineage,
-    concurrency,
+    triageBatchScheme: TRIAGE_BATCH_SCHEME,
+    triageMaxBatchFiles: TRIAGE_MAX_BATCH_FILES,
     triageRepairPolicyVersion: TRIAGE_REPAIR_POLICY_VERSION,
+    ...(codemapRef !== undefined && { codemap: codemapRef }),
   });
+}
+
+const BOILERPLATE_OR_ASSET_RE =
+  /(?:^|\/)(?:__tests__|tests?|fixtures?|mocks?|docs?|examples?)\/|\.(?:test|spec)\.[^.]+$|\.(?:css|scss|less|svg|png|jpg|jpeg|gif|ico|woff2?|ttf|md|txt|lock)$/iu;
+
+async function prefilterCodemapBoilerplate(
+  codemapDir: string,
+  files: readonly string[],
+  expectedSha256?: string,
+): Promise<{ readonly skippedFiles: readonly string[]; readonly remainingFiles: readonly string[] }> {
+  let manifest;
+  try {
+    manifest = await loadVerifiedCodemapManifest(codemapDir, expectedSha256);
+  } catch (error) {
+    if (error instanceof CodemapIntegrityError && error.code === 'codemap_absent') {
+      return { skippedFiles: [], remainingFiles: files };
+    }
+    throw error;
+  }
+  const [sinksDoc, routesDoc] = await Promise.all([
+    readVerifiedCodemapArtifact<{ readonly sinks?: readonly { readonly file: string }[] }>(
+      codemapDir,
+      manifest,
+      'sinks.json',
+      true,
+    ),
+    readVerifiedCodemapArtifact<{ readonly routes?: readonly { readonly file: string }[] }>(
+      codemapDir,
+      manifest,
+      'routes_static.json',
+      true,
+    ),
+  ]);
+  const activeSet = new Set<string>([
+    ...(sinksDoc.sinks ?? []).map((s) => s.file),
+    ...(routesDoc.routes ?? []).map((r) => r.file),
+  ]);
+  const skippedFiles: string[] = [];
+  const remainingFiles: string[] = [];
+  for (const file of files) {
+    if (BOILERPLATE_OR_ASSET_RE.test(file) && !activeSet.has(file)) {
+      skippedFiles.push(file);
+    } else {
+      remainingFiles.push(file);
+    }
+  }
+  return { skippedFiles, remainingFiles };
 }
 
 /**
@@ -263,6 +315,7 @@ export function buildResearchReduction(
     affectedTriageBatchCount: triage.affectedBatchCount,
     auditUnitCount: audit.consideredCount,
     salvagedAuditSessionCount: audit.salvagedSessionCount,
+    ...(audit.failedCount !== undefined && audit.failedCount > 0 && { failedAuditUnitCount: audit.failedCount }),
   };
 }
 
@@ -308,25 +361,70 @@ export async function runResearchStage(
     { ...RESEARCH_TOOLS, LANGUAGE_CONTEXT: '', BOUNDARY_CONTEXT: scope },
     { pipelineTestingMode: input.pipelineTestingMode },
   );
-  const renderedPromptsSha256 = buildFingerprint({ triageBasePrompt, auditBasePrompt });
+  const triageSystemPrompt = loader.renderSystemPrompt('triage', DEFAULT_CAPELLA_SYSTEM_PROMPTS.triage);
+  const triageRepairSystemPrompt = loader.renderSystemPrompt(
+    'triage_repair',
+    DEFAULT_CAPELLA_SYSTEM_PROMPTS.triage_repair,
+  );
+  const auditSystemPrompt = loader.renderSystemPrompt('research', DEFAULT_CAPELLA_SYSTEM_PROMPTS.research);
+  const hasSystemOverride =
+    triageSystemPrompt !== DEFAULT_CAPELLA_SYSTEM_PROMPTS.triage ||
+    triageRepairSystemPrompt !== DEFAULT_CAPELLA_SYSTEM_PROMPTS.triage_repair ||
+    auditSystemPrompt !== DEFAULT_CAPELLA_SYSTEM_PROMPTS.research;
+  const renderedPromptsSha256 = buildFingerprint({
+    triageBasePrompt,
+    auditBasePrompt,
+    ...(hasSystemOverride && {
+      triageSystemPromptSha256: sha256Bytes(triageSystemPrompt),
+      triageRepairSystemPromptSha256: sha256Bytes(triageRepairSystemPrompt),
+      auditSystemPromptSha256: sha256Bytes(auditSystemPrompt),
+    }),
+  });
+  const codemapContext =
+    input.codemapRef !== undefined
+      ? await loadCodemapPromptContext(input.codemapRef.dirPath, undefined, input.codemapRef.manifestSha256)
+      : '';
+  const sharedAuditBasePrompt = codemapContext ? `${auditBasePrompt}\n\n${codemapContext}` : auditBasePrompt;
+
+  const triageWorkers = input.triageWorkers ?? CAPELLA_TRIAGE_CONCURRENCY;
+  const auditWorkers = input.auditWorkers ?? CAPELLA_AUDIT_CONCURRENCY;
   const fingerprint = buildResearchFingerprint(
     identity.runInputFingerprint,
     renderedPromptsSha256,
     artifactLineage(input.architectureArtifact),
     artifactLineage(input.planArtifact),
+    input.codemapRef,
   );
-  const reused = await maybeReuseStage(input, 'research', fingerprint, isResearchValue, identity, startedAt);
+  // Invalidate old aggregate coverage, keeping the per-batch checkpoint keys stable.
+  const coverageFingerprint = input.codemapRef === undefined
+    ? fingerprint
+    : buildFingerprint({ researchFingerprint: fingerprint, coverageVersion: 2 });
+  const reused = await maybeReuseStage(input, 'research', coverageFingerprint, isResearchValue, identity, startedAt);
   if (reused) return reused;
 
   const allFiles = [...new Set(plan.value.investigations.flatMap((investigation) => investigation.target_files))].sort(
     compareText,
   );
-  const batches = batchFiles(allFiles).map((files) => ({
+  const prefiltered =
+    input.codemapRef !== undefined
+      ? await prefilterCodemapBoilerplate(input.codemapRef.dirPath, allFiles, input.codemapRef.manifestSha256)
+      : { skippedFiles: [], remainingFiles: allFiles };
+  const batches = batchFiles(prefiltered.remainingFiles).map((files) => ({
     files,
     batchId: buildFingerprint({ files }).slice(0, 20),
   }));
 
-  const triageWorkers = input.triageWorkers ?? CAPELLA_TRIAGE_CONCURRENCY;
+  const codemapManifest =
+    input.codemapRef !== undefined
+      ? await loadVerifiedCodemapManifest(input.codemapRef.dirPath, input.codemapRef.manifestSha256).catch(() => undefined)
+      : undefined;
+  const isTinyRepo = codemapManifest ? codemapManifest.scaleTier === 'tiny' : allFiles.length <= 25;
+  const triageMaxTurns = isTinyRepo ? 25 : TRIAGE_MAX_TURNS;
+  const auditMaxTurns = isTinyRepo ? 45 : AUDIT_MAX_TURNS;
+  const tinyRepoNote = isTinyRepo
+    ? '\n\nRepository scale note (`scaleTier=tiny`): inspect the assigned files directly and submit your structured result promptly without redundant directory scans.'
+    : '';
+
   const triageOutcomes = await runSettledPool(batches, triageWorkers, async (batch, index) => {
     // The label is display-only; it is derived from the dispatch index and kept out of the batch
     // and the checkpoint fingerprint, which must stay keyed on the batch content alone.
@@ -342,15 +440,15 @@ export async function runResearchStage(
     );
     if (cached) return { value: cached.value, usage: cached.usage, reused: true };
 
-    const userPrompt = `${triageBasePrompt}\n\nAssigned files:\n${batch.files.map((file) => `- ${file}`).join('\n')}`;
+    const userPrompt = `${triageBasePrompt}${tinyRepoNote}\n\nAssigned files:\n${batch.files.map((file) => `- ${file}`).join('\n')}`;
     const primaryResponse = await runtime.executor.run<TriageResult>({
       stage: 'research',
       role: 'small',
       cwd: input.repoPath,
-      systemPrompt: 'You are a rapid triage auditor. Classify every assigned file and optimize for recall.',
+      systemPrompt: triageSystemPrompt,
       userPrompt,
-      maxTurns: TRIAGE_MAX_TURNS,
-      timeoutMs: input.timeoutMs,
+      maxTurns: triageMaxTurns,
+      timeoutMs: effectiveSessionTimeoutMs(input.timeoutMs, runtime),
       tools: runtime.repositoryTools,
       outputSchema: Type.Unsafe(TRIAGE_SCHEMA),
       signal: runtime.signal,
@@ -364,7 +462,7 @@ export async function runResearchStage(
     const missingFiles = missingAssignedFiles(batch.files, classifications);
     if (missingFiles.length > 0) {
       const repairPrompt = [
-        triageBasePrompt,
+        `${triageBasePrompt}${tinyRepoNote}`,
         'Repair pass: the previous session was invalid or omitted the assigned files below. Classify every listed file.',
         missingFiles.map((file) => `- ${file}`).join('\n'),
       ].join('\n\n');
@@ -372,10 +470,10 @@ export async function runResearchStage(
         stage: 'research',
         role: 'small',
         cwd: input.repoPath,
-        systemPrompt: 'You are a rapid triage repair auditor. Classify every assigned file and optimize for recall.',
+        systemPrompt: triageSystemPrompt,
         userPrompt: repairPrompt,
-        maxTurns: TRIAGE_MAX_TURNS,
-        timeoutMs: input.timeoutMs,
+        maxTurns: triageMaxTurns,
+        timeoutMs: effectiveSessionTimeoutMs(input.timeoutMs, runtime),
         tools: runtime.repositoryTools,
         outputSchema: Type.Unsafe(TRIAGE_SCHEMA),
         signal: runtime.signal,
@@ -407,9 +505,30 @@ export async function runResearchStage(
     return { value, usage, reused: false };
   });
 
-  const triageFailure = triageOutcomes.find((outcome) => outcome.status === 'failed');
-  if (triageFailure?.status === 'failed') throw triageFailure.error;
+  const triageFailures = triageOutcomes.filter((outcome): outcome is PoolFailure => outcome.status === 'failed');
   const triageResults = successfulPoolValues(triageOutcomes);
+  const failedTriagePlaceholders: TriageCheckpoint[] = [];
+  if (triageFailures.length > 0) {
+    const aggregated = aggregateShardFailure(triageFailures, {
+      allowCancellation: runtime.signal.aborted,
+      stage: 'research',
+    });
+    const canSalvageTriage =
+      runtime.isFinalAttempt === true &&
+      triageResults.length > 0 &&
+      shardFailureKind(aggregated, { allowCancellation: runtime.signal.aborted }) === 'transient';
+    if (!canSalvageTriage) throw aggregated;
+    for (let index = 0; index < batches.length; index++) {
+      if (triageOutcomes[index]?.status === 'failed') {
+        const failedBatch = batches[index]!;
+        failedTriagePlaceholders.push({
+          batchId: failedBatch.batchId,
+          files: [...failedBatch.files],
+          classifications: [],
+        });
+      }
+    }
+  }
 
   const flaggedFiles = [
     ...new Set(
@@ -430,7 +549,6 @@ export async function runResearchStage(
     .filter((audit) => audit.flaggedFiles.length > 0);
 
   const nameAuditSession = createCapellaSessionNamer('audit');
-  const auditWorkers = input.auditWorkers ?? CAPELLA_AUDIT_CONCURRENCY;
   const auditOutcomes = await runSettledPool(audits, auditWorkers, async (audit) => {
     // Assign the label synchronously, before any await, so concurrent siblings cannot race.
     const sessionLabel = nameAuditSession(audit.investigation.title);
@@ -452,7 +570,7 @@ export async function runResearchStage(
 
     const value = await withTemporaryFindings(input.artifactRoot, [], async (findingsDir) => {
       const collector = createFindingCollector({ findingsDir });
-      const userPrompt = `${auditBasePrompt}\n\n${buildResearchAssignment(
+      const userPrompt = `${sharedAuditBasePrompt}${tinyRepoNote}\n\n${buildResearchAssignment(
         audit.investigation,
         audit.flaggedFiles,
         architecture.value.knowledgeBase,
@@ -463,12 +581,10 @@ export async function runResearchStage(
             stage: 'research',
             role: 'medium',
             cwd: input.repoPath,
-            systemPrompt:
-              'You are a deep security auditor. Audit the assigned hotspots and report each finding through ' +
-              'report_finding. A finding without one bare CWE cannot be reported.',
+            systemPrompt: auditSystemPrompt,
             userPrompt,
-            maxTurns: AUDIT_MAX_TURNS,
-            timeoutMs: input.timeoutMs,
+            maxTurns: auditMaxTurns,
+            timeoutMs: effectiveSessionTimeoutMs(input.timeoutMs, runtime),
             tools: [...runtime.repositoryTools, ...collector.tools],
             signal: runtime.signal,
             sessionLabel,
@@ -494,9 +610,20 @@ export async function runResearchStage(
     return { value: value.checkpoint, usage: value.usage, reused: false };
   });
 
-  const auditFailure = auditOutcomes.find((outcome) => outcome.status === 'failed');
-  if (auditFailure?.status === 'failed') throw auditFailure.error;
+  const auditFailures = auditOutcomes.filter((outcome): outcome is PoolFailure => outcome.status === 'failed');
   const auditResults = successfulPoolValues(auditOutcomes);
+  if (auditFailures.length > 0) {
+    const aggregated = aggregateShardFailure(auditFailures, {
+      allowCancellation: runtime.signal.aborted,
+      stage: 'research',
+    });
+    const canSalvageAudits =
+      runtime.isFinalAttempt === true &&
+      auditResults.length > 0 &&
+      shardFailureKind(aggregated, { allowCancellation: runtime.signal.aborted }) === 'transient';
+    if (!canSalvageAudits) throw aggregated;
+  }
+  const failedAuditCount = Math.max(0, audits.length - auditResults.length);
 
   const findings = combineFindings(auditResults.map((result) => result.value));
   // Durable traces of what triage flagged and which investigations actually ran,
@@ -527,13 +654,34 @@ export async function runResearchStage(
     ...auditResults,
   ];
   const usage = allUnits.reduce((total, result) => addUsage(total, result.usage), ZERO_CAPELLA_USAGE);
-  const triageCoverage = computeTriageCoverage(triageResults.map((result) => result.value));
+  const triageCheckpoints: TriageCheckpoint[] = [
+    ...(prefiltered.skippedFiles.length > 0
+      ? [
+          {
+            batchId: 'stage0-prefilter',
+            // Deterministic Stage-0 boilerplate/static-asset classification; classified as
+            // potentially_flawed=false so it is counted as classified rather than omitted.
+            files: [...prefiltered.skippedFiles],
+            classifications: prefiltered.skippedFiles.map((file) => ({
+              file,
+              potentially_flawed: false,
+              reason:
+                'Deterministically classified as non-security static asset/test/boilerplate by Stage-0 codemap prefilter (no static routes or sinks).',
+            })),
+          },
+        ]
+      : []),
+    ...triageResults.map((result) => result.value),
+    ...failedTriagePlaceholders,
+  ];
+  const triageCoverage = computeTriageCoverage(triageCheckpoints);
   const auditCoverage: ResearchAuditCoverage = {
     consideredCount: audits.length,
     completedCount: auditResults.length,
     salvagedSessionCount: auditResults.filter((result) => result.value.salvagedTurnLimit).length,
+    ...(failedAuditCount > 0 && { failedCount: failedAuditCount }),
   };
-  const reduced = triageCoverage.omittedCount > 0 || auditCoverage.salvagedSessionCount > 0;
+  const reduced = triageCoverage.omittedCount > 0 || auditCoverage.salvagedSessionCount > 0 || failedAuditCount > 0;
   const coverage = reduced ? 'reduced' : 'complete';
   const reduction = reduced ? buildResearchReduction(triageCoverage, auditCoverage) : undefined;
   const value: ResearchValue = {
@@ -546,5 +694,5 @@ export async function runResearchStage(
     auditCoverage,
     ...(reduction !== undefined && { reduction }),
   };
-  return completeStage(input, 'research', fingerprint, usage, value, identity, startedAt);
+  return completeStage(input, 'research', coverageFingerprint, usage, value, identity, startedAt);
 }

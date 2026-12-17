@@ -15,6 +15,7 @@
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { fs, glob, path } from 'zx';
+import { isPathDeniedByPermissionConfig } from './permission-system.js';
 
 export interface TodoItem {
   content: string;
@@ -58,7 +59,18 @@ export function createTodoWriteTool(): ToolDefinition {
   });
 }
 
-export function createGlobTool(cwd: string): ToolDefinition {
+function assertSafeGlobPattern(pattern: string): void {
+  const trimmed = pattern.trim();
+  if (path.isAbsolute(trimmed) || trimmed.startsWith('/') || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) {
+    throw new Error(`Glob pattern cannot traverse parent directories or use absolute paths: "${pattern}"`);
+  }
+}
+
+export function createGlobTool(
+  cwd: string,
+  options?: { readonly isPathDenied?: (candidatePath: string) => boolean },
+): ToolDefinition {
+  const isDenied = options?.isPathDenied ?? ((candidate: string) => isPathDeniedByPermissionConfig(candidate));
   return defineTool({
     name: 'glob',
     label: 'Glob',
@@ -71,21 +83,49 @@ export function createGlobTool(cwd: string): ToolDefinition {
       path: Type.Optional(Type.String({ description: 'Directory to search in. Omit for the repository root.' })),
     }),
     async execute(_toolCallId, params) {
-      const searchRoot = params.path ? path.resolve(cwd, params.path) : cwd;
+      assertSafeGlobPattern(params.pattern);
+      const realRoot = await fs.realpath(cwd);
+      const searchRoot = params.path ? path.resolve(realRoot, params.path) : realRoot;
+      const rootRel = path.relative(realRoot, searchRoot);
+      if (rootRel.startsWith('..') || path.isAbsolute(rootRel)) {
+        throw new Error(`Glob path escapes repository root: "${params.path}"`);
+      }
+      const realSearchRoot = await fs.realpath(searchRoot).catch(() => undefined);
+      if (
+        realSearchRoot === undefined ||
+        (realSearchRoot !== realRoot && !realSearchRoot.startsWith(`${realRoot}${path.sep}`))
+      ) {
+        throw new Error(`Glob path escapes repository root via symlink: "${params.path}"`);
+      }
+      if (rootRel !== '' && isDenied(rootRel)) {
+        throw new Error(`Glob path is denied by code_path avoid rules: "${params.path}"`);
+      }
       const matches = await glob.globby(params.pattern, {
-        cwd: searchRoot,
+        cwd: realSearchRoot,
         absolute: true,
         dot: true,
         onlyFiles: true,
         followSymbolicLinks: false,
       });
 
-      if (matches.length === 0) {
+      const confinedMatches: string[] = [];
+      for (const file of matches) {
+        const realFile = await fs.realpath(file).catch(() => undefined);
+        if (!realFile || !realFile.startsWith(`${realRoot}${path.sep}`)) continue;
+        const relPosix = path.relative(realRoot, realFile).split(path.sep).join('/');
+        if (relPosix === '.git' || relPosix.startsWith('.git/') || relPosix === '.shannon' || relPosix.startsWith('.shannon/')) {
+          continue;
+        }
+        if (isDenied(relPosix) || isDenied(realFile)) continue;
+        confinedMatches.push(realFile);
+      }
+
+      if (confinedMatches.length === 0) {
         return { content: [{ type: 'text' as const, text: 'No files found' }], details: undefined };
       }
 
       const withMtime = await Promise.all(
-        matches.map(async (file) => {
+        confinedMatches.map(async (file) => {
           try {
             return { file, mtime: (await fs.stat(file)).mtimeMs };
           } catch {

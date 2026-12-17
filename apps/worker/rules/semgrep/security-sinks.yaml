@@ -1,0 +1,306 @@
+rules:
+  - id: shannon.sqli.python-cursor-execute
+    languages: [python]
+    severity: WARNING
+    message: Potential dynamic SQL execution via DB cursor
+    metadata:
+      category: sqli
+      confidence: high
+    pattern-either:
+      - pattern: $CUR.execute($SQL, ...)
+      - pattern: $CUR.executemany($SQL, ...)
+
+  - id: shannon.sqli.go-raw-sql
+    languages: [go]
+    severity: WARNING
+    message: Potential SQL / GORM query sink with non-literal argument
+    metadata:
+      category: sqli
+      confidence: high
+    pattern-either:
+      - pattern: $DB.Query($Q, ...)
+      - pattern: $DB.QueryRow($Q, ...)
+      - pattern: $DB.Exec($Q, ...)
+      - pattern: $DB.Raw($Q, ...)
+      - pattern: $DB.Where($Q, ...)
+      - pattern: $DB.Find($OUT, $COND)
+
+  - id: shannon.sqli.js-raw-query
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Potential dynamic SQL query invocation
+    metadata:
+      category: sqli
+      confidence: medium
+    pattern-either:
+      - pattern: $DB.query($Q, ...)
+      - pattern: $DB.execute($Q, ...)
+      - pattern: $DB.$METHOD(`...${$VAR}...`, ...)
+
+  - id: shannon.sqli.java
+    languages: [java]
+    severity: WARNING
+    message: Potential SQL query sink (Java)
+    metadata:
+      category: sqli
+      confidence: medium
+    pattern-either:
+      - pattern: $STMT.executeQuery($Q)
+      - pattern: $STMT.execute($Q)
+
+  - id: shannon.sqli.php
+    languages: [php]
+    severity: WARNING
+    message: Potential SQL query sink (PHP)
+    metadata:
+      category: sqli
+      confidence: medium
+    pattern-either:
+      - pattern: mysqli_query($CONN, $Q)
+      - pattern: $PDO->query($Q)
+
+  - id: shannon.sqli.ruby
+    languages: [ruby]
+    severity: WARNING
+    message: Potential SQL query sink (Ruby)
+    metadata:
+      category: sqli
+      confidence: medium
+    pattern-either:
+      - pattern: $MODEL.where("...#{$VAR}...")
+
+  - id: shannon.cmdi.python
+    languages: [python]
+    severity: WARNING
+    message: Command execution sink (Python)
+    metadata:
+      category: cmdi
+      confidence: high
+    pattern-either:
+      - pattern: os.system(...)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+
+  - id: shannon.cmdi.multi
+    languages: [javascript, typescript, go, php, ruby, java]
+    severity: WARNING
+    message: Command execution sink
+    metadata:
+      category: cmdi
+      confidence: high
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: child_process.execSync(...)
+      - pattern: exec.Command(...)
+      - pattern: Runtime.getRuntime().exec(...)
+      - pattern: shell_exec(...)
+      - pattern: system(...)
+
+  - id: shannon.ssti-xss.python
+    languages: [python]
+    severity: WARNING
+    message: Server-side template injection sink (Python)
+    metadata:
+      category: xss_ssti
+      confidence: high
+    pattern-either:
+      - pattern: flask.render_template_string(...)
+      - pattern: render_template_string(...)
+      - pattern: markupsafe.Markup(...)
+      - pattern: Markup(...)
+
+  - id: shannon.ssti-xss.js
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: DOM / JSX XSS or eval sink
+    metadata:
+      category: xss_ssti
+      confidence: high
+    pattern-either:
+      - pattern: $EL.innerHTML = ...
+      - pattern: eval(...)
+
+  - id: shannon.ssti-xss.jsx
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: JSX dangerouslySetInnerHTML sink
+    metadata:
+      category: xss_ssti
+      confidence: high
+    pattern-regex: dangerouslySetInnerHTML
+
+  - id: shannon.path.multi
+    languages: [python, javascript, typescript, go, java, php]
+    severity: WARNING
+    message: Filesystem path / arbitrary file read-write sink
+    metadata:
+      category: path_traversal
+      confidence: medium
+    pattern-either:
+      - pattern: http.ServeFile(...)
+      - pattern: flask.send_file(...)
+      - pattern: send_file(...)
+      - pattern: os.Open(...)
+      - pattern: os.ReadFile(...)
+      - pattern: fs.readFile(...)
+      - pattern: fs.readFileSync(...)
+      - pattern: file_get_contents(...)
+
+  - id: shannon.ssrf.multi
+    languages: [python, javascript, typescript, go, java, php]
+    severity: WARNING
+    message: Outbound HTTP request SSRF sink
+    metadata:
+      category: ssrf
+      confidence: medium
+    pattern-either:
+      - pattern: requests.get(...)
+      - pattern: requests.post(...)
+      - pattern: requests.request(...)
+      - pattern: urllib.request.urlopen(...)
+      - pattern: fetch(...)
+      - pattern: axios.get(...)
+      - pattern: axios.post(...)
+      - pattern: http.Get(...)
+      - pattern: http.NewRequest(...)
+      - pattern: curl_exec(...)
+
+  - id: shannon.auth-deser.python
+    languages: [python]
+    severity: WARNING
+    message: Deserialization or weak JWT verification sink (Python)
+    metadata:
+      category: auth_deser
+      confidence: high
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: yaml.load(...)
+      - pattern: yaml.unsafe_load(...)
+      - pattern: jwt.decode(..., verify=False, ...)
+      - pattern: |
+          jwt.decode(..., options={..., "verify_signature": False, ...}, ...)
+
+  - id: shannon.auth-deser.js-php
+    languages: [javascript, typescript, php]
+    severity: WARNING
+    message: Weak JWT secret or unsafe deserialization sink
+    metadata:
+      category: auth_deser
+      confidence: high
+    pattern-either:
+      - pattern: jwt.verify($TOK, "...")
+      - pattern: unserialize(...)
+
+  - id: shannon.xss.file-serve-mime
+    languages: [go, python, javascript, typescript]
+    severity: WARNING
+    message: File serving endpoint — check Content-Type/SVG/HTML stored XSS and attachment headers
+    metadata:
+      category: xss_ssti
+      confidence: medium
+    pattern-either:
+      - pattern: http.ServeFile(...)
+      - pattern: flask.send_file(...)
+      - pattern: send_file(...)
+      - pattern: $RES.sendFile(...)
+
+  - id: shannon.xss.go-template-write
+    languages: [go]
+    severity: WARNING
+    message: Unescaped Go HTML/JS template conversion sink
+    metadata:
+      category: xss_ssti
+      confidence: medium
+    pattern-either:
+      - pattern: template.HTML(...)
+      - pattern: template.JS(...)
+      - pattern: template.HTMLAttr(...)
+
+  - id: shannon.xss.js-dom-extended
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Direct DOM HTML/script injection sink
+    metadata:
+      category: xss_ssti
+      confidence: high
+    pattern-either:
+      - pattern: document.write(...)
+      - pattern: $EL.insertAdjacentHTML(...)
+      - pattern: $EL.outerHTML = ...
+
+  - id: shannon.auth.go-cookie-crypto
+    languages: [go]
+    severity: WARNING
+    message: Cookie, JWT, password verification, or weak-hash security boundary (Go)
+    metadata:
+      category: auth_deser
+      confidence: medium
+    pattern-either:
+      - pattern: http.SetCookie(...)
+      - pattern: jwt.Parse(...)
+      - pattern: bcrypt.CompareHashAndPassword(...)
+      - pattern: md5.New()
+      - pattern: md5.Sum(...)
+      - pattern: sha1.New()
+
+  - id: shannon.auth.js-py-cookie-crypto
+    languages: [javascript, typescript, python]
+    severity: WARNING
+    message: Client-side cookie write, JWT verification, or weak-hash boundary
+    metadata:
+      category: auth_deser
+      confidence: medium
+    pattern-either:
+      - pattern: jwt.verify(...)
+      - pattern: hashlib.md5(...)
+      - pattern: crypto.createHash("md5")
+      - pattern: document.cookie = ...
+
+  # --- Coverage-gap sinks: newer real-project bug classes (auth transport, disclosure, paths) ---
+
+  - id: shannon.auth.websocket-upgrade
+    languages: [go]
+    severity: WARNING
+    message: WebSocket upgrade — verify the session is re-validated after upgrade and Origin is checked
+    metadata:
+      category: auth
+      confidence: medium
+    pattern-either:
+      - pattern: websocket.Upgrader{...}
+      - pattern: $U.Upgrade($W, $R, nil)
+
+  - id: shannon.auth.js-cookie-write
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Client-side cookie write — verify HttpOnly/Secure/SameSite and script-exfiltration exposure
+    metadata:
+      category: auth
+      confidence: high
+    pattern-either:
+      - pattern: document.cookie = $V
+
+  - id: shannon.misc.go-error-disclosure
+    languages: [go]
+    severity: WARNING
+    message: Raw error text written to an HTTP response — information disclosure
+    metadata:
+      category: misc
+      confidence: medium
+    pattern-either:
+      - pattern: $W.Write([]byte($ERR.Error()))
+      - pattern: http.Error($W, $ERR.Error(), ...)
+      - pattern: fmt.Fprintf($W, $FMT, $ERR)
+
+  - id: shannon.misc.go-user-controlled-path
+    languages: [go]
+    severity: WARNING
+    message: Filesystem path built from a request-controlled value — verify directory confinement
+    metadata:
+      category: misc
+      confidence: medium
+    pattern-either:
+      - pattern: filepath.Join($ROOT, mux.Vars($R)[$K])
+      - pattern: filepath.Join($ROOT, $R.FormValue(...))
+      - pattern: filepath.Join($ROOT, $R.URL.Query().Get(...))

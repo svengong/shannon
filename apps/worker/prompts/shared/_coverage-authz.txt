@@ -1,0 +1,34 @@
+<coverage_invariants>
+# Authorization coverage invariants (real-project hardening)
+
+Object-level authorization is where real applications fail most often, and where a route-level
+check gives a false sense of safety. For EACH item, record either a finding (exploitation queue) or
+a verified-safe control with the file:line that enforces it. Track each with `todo_write`.
+
+## 1) Resolver-level object authorization
+- Parent authorization does not propagate: a guarded parent query says nothing about the child
+  relation fields it exposes (e.g. a list of child objects, shares, members or comments) — each
+  child resolver must re-check ownership of the object it returns. Enumerate every field resolver
+  that returns a model relation.
+- Mutations that take an object ID must compare the target's owner/`user_id` against the caller,
+  not merely require a session.
+- Ownership checks that read the *request body* ID but compare against a *different* stored ID
+  (e.g. checking the ID from the mutation input while the stored row carries its own parent ID)
+  are broken checks, not missing ones — verify which identifier is compared.
+
+## 2) Role and flag evaluation
+- Any code path that decides authorization from a client-supplied or token-embedded `admin`/`role`
+  flag must re-read the current user row. A token owner's `Admin` bit is not the same as the
+  requesting user's.
+- Admin-only mutations must be gated by a directive/middleware that resolves the live user, not by
+  a field on the returned object.
+
+## 3) Aggregate and side-channel leaks
+- Subscriptions / broadcasts: confirm the tenant filter is applied per subscriber
+  (e.g. notifications, job/scanner progress, resource updates). A global broadcast leaks other
+  users' activity and object names.
+- Fields that expose identity (owner / user / membership relations on a shared or referenced
+  object) should be reachable only when the caller already has that relationship.
+- Error paths must not distinguish "not found" from "not yours" in a way that enables enumeration
+  of private object IDs.
+</coverage_invariants>

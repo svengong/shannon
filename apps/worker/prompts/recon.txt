@@ -73,11 +73,12 @@ A component is **out-of-scope** if it **cannot** be invoked through the running 
 
 <cli_tools>
 Please use these tools for the following use cases:
-- `task` tool: **MANDATORY for ALL source code analysis.** You MUST delegate all code reading, searching, and analysis to `task` agents. DO NOT use `read`, `glob`, or `grep` tools for source code.
+- **`read` / `grep` / `glob` / `find` / `ls` / `read_tool_output`:** Use directly to verify handlers, routes, middleware, and sanitization in source code.
+- **`task` tool:** Optional delegation for large parallel source code searches or multi-module exploration.
 - **Browser Automation (playwright-cli skill):** For all browser interactions, invoke the `playwright-cli` skill to learn available commands. Always pass `-s={{PLAYWRIGHT_SESSION}}` to every command for session isolation.
 - **`bash` tool:** Use for creating directories, copying files, and other shell commands as needed.
 
-**CRITICAL TASK AGENT RULE:** You are PROHIBITED from using `read`, `glob`, or `grep` tools for source code analysis. All code examination must be delegated to `task` agents for deeper, more thorough analysis.
+@include(shared/_fallback-read.txt)
 </cli_tools>
 
 <system_architecture>

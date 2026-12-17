@@ -74,6 +74,36 @@ export interface AgenticSastConfig {
   enabled: 'true' | 'false';
 }
 
+export type ConcurrencyScalar = number | string;
+
+export interface ConcurrencyConfig {
+  global_llm?: ConcurrencyScalar;
+  max_lanes?: ConcurrencyScalar;
+  lane_instances?: ConcurrencyScalar;
+  pre_recon?: ConcurrencyScalar;
+  recon?: ConcurrencyScalar;
+  capella_triage?: ConcurrencyScalar;
+  capella_audit?: ConcurrencyScalar;
+  capella_review?: ConcurrencyScalar;
+  capella_critic?: ConcurrencyScalar;
+  capella_confirm?: ConcurrencyScalar;
+  capella_calibrate?: ConcurrencyScalar;
+}
+
+export interface DistributedConcurrencyConfig {
+  global_llm?: number;
+  max_lanes?: number;
+  lane_instances?: number;
+  pre_recon?: number;
+  recon?: number;
+  capella_triage?: number;
+  capella_audit?: number;
+  capella_review?: number;
+  capella_critic?: number;
+  capella_confirm?: number;
+  capella_calibrate?: number;
+}
+
 export interface Config {
   rules?: Rules;
   authentication?: Authentication;
@@ -82,6 +112,7 @@ export interface Config {
   exploit?: 'true' | 'false';
   report?: ReportConfig;
   rules_of_engagement?: string;
+  concurrency?: ConcurrencyConfig;
 }
 
 /** Report config after coercion. The YAML form of `sarif` is a string (see ReportConfig). */
@@ -97,6 +128,7 @@ export interface DistributedConfig {
   exploit: boolean;
   report: DistributedReportConfig;
   rules_of_engagement: string;
+  concurrency?: DistributedConcurrencyConfig;
 }
 
 /**

@@ -115,6 +115,8 @@ const OPERATION_LABELS = new Set([
   'Finalize report without SARIF',
   'Saving final report state',
   'Surface customer report',
+  'Running sharded exploit lanes',
+  'Cleaning up lane workspace',
 ]);
 
 function safeClassName(value: string | undefined): string | undefined {
@@ -230,7 +232,7 @@ export function safeOperationLabel(value: string): string {
 
 export function safeOperationKey(value: string): string {
   if (
-    /^(?:preflight|cyber-access|agentic-sast|miscellaneous-pipeline|report:(?:initialize|assemble|compact|checkpoint|finalize|finalize-degraded|terminal|surface))$/u.test(
+    /^(?:preflight|cyber-access|agentic-sast|miscellaneous-pipeline|exploit-lanes|lane-cleanup|report:(?:initialize|assemble|compact|checkpoint|finalize|finalize-degraded|terminal|surface))$/u.test(
       value,
     ) ||
     /^agentic-sast:(?:architecture|threat-model|plan|research|dedupe|review|critic|confirm|calibrate)$/u.test(value) ||
@@ -254,6 +256,7 @@ export function safeCliIdentifier(value: string): string {
 export function safeTemporalStatus(value: string): string {
   return [
     'RUNNING',
+    'PAUSED',
     'UNSPECIFIED',
     'COMPLETED',
     'FAILED',

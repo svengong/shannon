@@ -1,0 +1,33 @@
+<coverage_invariants>
+# Miscellaneous / cross-cutting coverage invariants
+
+These classes are usually reported as "notes" and therefore skipped. In a real-project review they
+are still findings when they leak data, crash a process, or escape a boundary. For EACH item,
+either raise it as a finding or record the verified-safe control with file:line.
+
+## 1) Robustness against anonymous input
+- Every handler that dereferences a pointer derived from a lookup (e.g. an owner/user relation, a
+  parent ID, or a password field on a row that may be NULL) must be checked for the "row exists
+  but field/relation is NULL" case, and for a nil result on an unknown ID.
+- Panics in a request path are denial-of-service: confirm a recovery middleware exists, and do not
+  assume `recover()` makes an unauthenticated panic acceptable.
+
+## 2) Error and metadata disclosure
+- Catch-all / SPA / static handlers: returning raw error strings, filesystem stat errors or stack
+  details to the client discloses filesystem layout.
+- Response headers: framing (`X-Frame-Options` / `frame-ancestors`), `X-Content-Type-Options`,
+  referrer policy. Absence is a finding at the same severity as a reflected XSS amplifier when the
+  app renders user content.
+- Configuration surfaces: fields / endpoints that return server config (API keys, feature flags,
+  tokens) must be authorized; "it is only a public key" is a claim to verify against the field's
+  access control, not to assume.
+
+## 3) Filesystem and resource boundaries
+- Root-path / library configuration handlers (scan roots, import paths, allowed directories) must
+  confine to an allowlisted base directory and resolve symlinks before use.
+- Long-lived workers holding a global mutex/lock while writing synchronously to a bounded or
+  unbuffered channel (or performing subscriber broadcasts) are blocking-broadcast DoS findings:
+  one slow consumer stalls every concurrent request.
+- File descriptors opened in loops or panics must be closed on the error path (leaked fd's become
+  a process-wide denial of service under load).
+</coverage_invariants>

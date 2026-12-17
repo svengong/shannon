@@ -12,6 +12,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { failWith } from '../errors.js';
 import { commandPrefix, isLocal } from '../mode.js';
+import { isTerminal as isTerminalStatus } from '../scan/derive.js';
 import { type RenderInput, renderScan } from '../scan/render.js';
 import { toStatusJson } from '../scan/status-json.js';
 import { displaySplash } from '../splash.js';
@@ -31,11 +32,6 @@ const SHOW_CURSOR = '\x1b[?25h';
 /** Redraw cadence for the spinner animation; data is refreshed on the slower poll. */
 const RENDER_MS = 120;
 const POLL_MS = 1200;
-
-/** Terminal = anything other than an open, running execution. */
-function isTerminalStatus(status: string): boolean {
-  return status !== 'RUNNING' && status !== 'UNSPECIFIED';
-}
 
 /**
  * Read one scan description, telling the two failure modes apart. A stale activity mirror
@@ -74,6 +70,7 @@ function physicalRows(frame: string): number {
 }
 
 function exitCodeFor(input: RenderInput): number {
+  if (input.temporalStatus === 'RUNNING' && input.workerStatus === 'missing') return 2;
   if (input.temporalStatus === 'FAILED' || input.temporalStatus === 'TIMED_OUT') return 1;
   if (input.state?.status === 'failed') return 1;
   return 0;
@@ -81,7 +78,9 @@ function exitCodeFor(input: RenderInput): number {
 
 /** Live view of a running scan: its progress query plus the in-flight agents from describe. */
 async function buildRunningInput(workspace: string, workflowId: string, desc: ScanDescription): Promise<RenderInput> {
-  const state = await queryProgress(workflowId);
+  const state = desc.workerStatus === 'missing' || desc.status !== 'RUNNING'
+    ? null
+    : await queryProgress(workflowId);
   return {
     workspace,
     workflowId,
@@ -89,6 +88,8 @@ async function buildRunningInput(workspace: string, workflowId: string, desc: Sc
     state,
     running: desc.runningAgents,
     ...(desc.startedAt !== undefined && { startedAt: desc.startedAt }),
+    ...(desc.workerStatus !== undefined && { workerStatus: desc.workerStatus }),
+    ...(desc.workerPollerCount !== undefined && { workerPollerCount: desc.workerPollerCount }),
   };
 }
 

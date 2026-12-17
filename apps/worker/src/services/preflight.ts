@@ -14,7 +14,7 @@
  * Checks run sequentially, cheapest first:
  * 1. Repository path exists and is a directory
  * 2. Config file parses and validates (if provided)
- * 3. code_path rules match real entries in the repo (filesystem only)
+ * 3. focus code_path rules match real entries in the repo (filesystem only; unmatched avoid rules warn)
  * 4. Credentials validate via a minimal pi session against the run's own model
  * 5. Target URL resolves, is not link-local (cloud metadata), and is reachable (DNS + HTTP)
  */
@@ -187,7 +187,7 @@ interface MissingCodePath {
   description?: string;
 }
 
-async function validateCodePathsExist(
+export async function validateCodePathsExist(
   config: Config,
   repoPath: string,
   logger: ActivityLogger,
@@ -203,33 +203,46 @@ async function validateCodePathsExist(
 
   logger.info(`Validating ${tagged.length} code_path rule(s) against repo...`);
 
-  // ≥1 match is the only property enforced — malformed globs simply match nothing.
-  const missing: MissingCodePath[] = [];
+  const missingAvoid: MissingCodePath[] = [];
+  const missingFocus: MissingCodePath[] = [];
   for (const { kind, rule } of tagged) {
     if (!(await patternMatchesAny(repoPath, rule.value))) {
       const entry: MissingCodePath = { kind, value: rule.value };
       if (rule.description) {
         entry.description = rule.description;
       }
-      missing.push(entry);
+      if (kind === 'avoid') {
+        missingAvoid.push(entry);
+      } else {
+        missingFocus.push(entry);
+      }
     }
   }
 
-  if (missing.length > 0) {
-    const lines = missing.map((m) => `[${m.kind}] '${m.value}'${m.description ? ` - ${m.description}` : ''}`);
+  if (missingAvoid.length > 0) {
+    const avoidSummary = missingAvoid
+      .map((m) => `'${m.value}'${m.description ? ` (${m.description})` : ''}`)
+      .join(', ');
+    logger.warn(
+      `avoid code_path rule(s) currently match no files in the repo (kept as deny globs): ${avoidSummary}`,
+    );
+  }
+
+  if (missingFocus.length > 0) {
+    const lines = missingFocus.map((m) => `[${m.kind}] '${m.value}'${m.description ? ` - ${m.description}` : ''}`);
     return err(
       new PentestError(
-        `code_path rules don't match any file or directory in the repo:\n  - ${lines.join('\n  - ')}\n` +
-          `Fix the patterns or remove the rules.`,
+        `focus code_path rules don't match any file or directory in the repo:\n  - ${lines.join('\n  - ')}\n` +
+          `Fix the focus patterns or remove the unmatched focus rules.`,
         'config',
         false,
-        { missing },
+        { checkCode: 'focus-code-path-not-found', missing: missingFocus },
         ErrorCode.CONFIG_VALIDATION_FAILED,
       ),
     );
   }
 
-  logger.info('All code_path rules matched');
+  logger.info('All focus code_path rules matched');
   return ok(undefined);
 }
 
@@ -525,7 +538,7 @@ async function validateTargetUrl(targetUrl: string, logger: ActivityLogger): Pro
  *
  * 1. Repository path exists and is a directory
  * 2. Config file parses and validates (if configPath provided)
- * 3. code_path rules match at least one entry in the repo (skipped without config)
+ * 3. focus code_path rules match at least one entry in the repo (skipped without config; unmatched avoid rules warn)
  * 4. Credentials validate (API key, OAuth, or Bedrock)
  * 5. Target URL is reachable from the container
  *
@@ -553,7 +566,8 @@ export async function runPreflightChecks(
     parsedConfig = configResult.value;
   }
 
-  // 3. code_path rules must match real entries in the repo (filesystem only).
+  // 3. focus code_path rules must match real entries in the repo (filesystem only);
+  // unmatched avoid rules warn and remain active as deny globs.
   // Runs after both repo and config are valid, before any network round-trip.
   if (parsedConfig) {
     const codePathResult = await validateCodePathsExist(parsedConfig, repoPath, logger);

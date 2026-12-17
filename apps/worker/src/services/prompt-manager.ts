@@ -5,6 +5,7 @@
 // as published by the Free Software Foundation.
 
 import { fs, path } from 'zx';
+import { readPromptOverrideSync } from './prompt-overrides.js';
 import { PROMPTS_DIR } from '../paths.js';
 import { PLAYWRIGHT_SESSION_MAPPING } from '../session-manager.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
@@ -162,6 +163,12 @@ interface PromptVariables {
   analysisClasses?: readonly VulnClass[];
   AUTH_STATE_FILE: string;
   PLAYWRIGHT_SESSION?: string;
+  /** Lane-instance exploit scope: the queue IDs this instance may act on, for prompt scoping. */
+  LANE_INSTANCE_IDS?: readonly string[];
+  /** Repo-relative path of this instance's shard queue file (P1[b] pre-action scope gating). */
+  LANE_INSTANCE_QUEUE_PATH?: string;
+  /** Path to the compact pre-extracted per-group source context packet inside instanceDir. */
+  LANE_INSTANCE_CONTEXT_PATH?: string;
 }
 
 interface IncludeReplacement {
@@ -178,16 +185,20 @@ async function buildLoginInstructions(
   authentication: Authentication,
   logger: ActivityLogger,
   promptsBaseDir: string = PROMPTS_DIR,
+  pipelineTestingMode: boolean = false,
 ): Promise<string> {
   try {
-    // 1. Load the login instructions template
+    const sharedOverride = !pipelineTestingMode ? readPromptOverrideSync('shared/login-instructions') : undefined;
     const loginInstructionsPath = path.join(promptsBaseDir, 'shared', 'login-instructions.txt');
-
-    if (!(await fs.pathExists(loginInstructionsPath))) {
-      throw new PentestError('Login instructions template not found', 'filesystem', false, { loginInstructionsPath });
+    let fullTemplate: string;
+    if (sharedOverride?.user_template !== undefined) {
+      fullTemplate = sharedOverride.user_template;
+    } else {
+      if (!(await fs.pathExists(loginInstructionsPath))) {
+        throw new PentestError('Login instructions template not found', 'filesystem', false, { loginInstructionsPath });
+      }
+      fullTemplate = await fs.readFile(loginInstructionsPath, 'utf8');
     }
-
-    const fullTemplate = await fs.readFile(loginInstructionsPath, 'utf8');
 
     const getSection = (content: string, sectionName: string): string => {
       const regex = new RegExp(`<!-- BEGIN:${sectionName} -->([\\s\\S]*?)<!-- END:${sectionName} -->`, 'g');
@@ -272,7 +283,11 @@ async function buildLoginInstructions(
 }
 
 // Pure function: Process @include() directives
-async function processIncludes(content: string, baseDir: string): Promise<string> {
+async function processIncludes(
+  content: string,
+  baseDir: string,
+  checkGlobalOverrides: boolean = true,
+): Promise<string> {
   const includeRegex = /@include\(([^)]+)\)/g;
   const resolvedBase = path.resolve(baseDir);
 
@@ -286,7 +301,10 @@ async function processIncludes(content: string, baseDir: string): Promise<string
           baseDir: resolvedBase,
         });
       }
-      const sharedContent = await fs.readFile(includePath, 'utf8');
+      const relPromptId = path.relative(resolvedBase, includePath).replace(/\\/g, '/').replace(/\.txt$/, '');
+      const override = checkGlobalOverrides ? readPromptOverrideSync(relPromptId) : undefined;
+      const sharedContent =
+        override?.user_template !== undefined ? override.user_template : await fs.readFile(includePath, 'utf8');
       return {
         placeholder: match[0],
         content: sharedContent,
@@ -340,6 +358,7 @@ async function interpolateVariables(
   config: DistributedConfig | null = null,
   logger: ActivityLogger,
   promptsBaseDir: string = PROMPTS_DIR,
+  pipelineTestingMode: boolean = false,
 ): Promise<string> {
   try {
     if (!template || typeof template !== 'string') {
@@ -360,6 +379,37 @@ async function interpolateVariables(
     let result = template;
     result = replaceLiteral(result, /{{WEB_URL}}/g, variables.webUrl);
     result = replaceLiteral(result, /{{REPO_PATH}}/g, variables.repoPath);
+    // Lane-instance scope note: appended (not a template placeholder) so every exploit prompt
+    // gains it without template edits. The collector still rejects out-of-scope IDs; this keeps
+    // the session from wasting effort on other instances' queue items in the first place.
+    if (variables.LANE_INSTANCE_IDS && variables.LANE_INSTANCE_IDS.length > 0) {
+      const scopeNote = `\n\n[LANE INSTANCE SCOPE] You are one of several concurrent instances for this class. Your assigned exploitation queue items are ONLY: ${variables.LANE_INSTANCE_IDS.join(', ')}. Process every assigned item; do NOT act on or report any other queue item — a sibling instance owns it. The add_exploit tool will reject unassigned IDs.`;
+      result = `${result}${scopeNote}`;
+      // P1[b] pre-action scope: rewrite every literal `.shannon/deliverables/<class>_exploitation_queue.json`
+      // reference to the per-instance shard queue file the host prepared, so the session READS
+      // only its own assignments. Without this, the unassigned IDs are merely discouraged in the
+      // scope note while the whole-class queue file (and its file-read tool) stays reachable.
+      // The host names the shard file, so this stays a pure string substitution.
+      if (variables.LANE_INSTANCE_QUEUE_PATH !== undefined) {
+        const instanceDir = path.dirname(variables.LANE_INSTANCE_QUEUE_PATH);
+        const instanceScratchpadDir = path.join(instanceDir, 'scratchpad');
+        const contextHint =
+          variables.LANE_INSTANCE_CONTEXT_PATH !== undefined
+            ? ` Start by reading your pre-extracted compact context packet (${variables.LANE_INSTANCE_CONTEXT_PATH}) and your assigned queue (${variables.LANE_INSTANCE_QUEUE_PATH}) before opening broader recon deliverables (only read full recon files if a target dependency or auth detail is missing).`
+            : '';
+        result = `${result}${contextHint} Write any intermediate scratch files ONLY inside your private directory: ${instanceDir} (for example ${instanceScratchpadDir} or /tmp).`;
+        const scratchpadTarget = `${variables.repoPath}/.shannon/scratchpad`;
+        result = result.replaceAll(scratchpadTarget, () => instanceScratchpadDir);
+        const queueBasename = path.basename(variables.LANE_INSTANCE_QUEUE_PATH);
+        const queueClassMatch = /^(?:([a-z]+)-instance-\d+|([a-z]+))_exploitation_queue\.json$/.exec(queueBasename);
+        const classPattern = queueClassMatch?.[1] ?? queueClassMatch?.[2] ?? '[a-z]+';
+        const queuePathPattern = new RegExp(
+          `(?:[A-Za-z0-9_.-]+\\/)*deliverables\\/${classPattern}_exploitation_queue\\.json`,
+          'g',
+        );
+        result = replaceLiteral(result, queuePathPattern, variables.LANE_INSTANCE_QUEUE_PATH);
+      }
+    }
     if (result.includes('{{ASSESSMENT_DATE}}')) {
       if (variables.assessmentDate === undefined) {
         throw new PentestError('Prompt requires a workflow-owned assessment date', 'prompt', false, {
@@ -410,7 +460,12 @@ async function interpolateVariables(
     }
 
     if (config?.authentication?.login_flow) {
-      const loginInstructions = await buildLoginInstructions(config.authentication, logger, promptsBaseDir);
+      const loginInstructions = await buildLoginInstructions(
+        config.authentication,
+        logger,
+        promptsBaseDir,
+        pipelineTestingMode,
+      );
       result = replaceLiteral(result, /{{LOGIN_INSTRUCTIONS}}/g, loginInstructions);
     } else {
       result = result.replace(/{{LOGIN_INSTRUCTIONS}}/g, '');
@@ -501,6 +556,12 @@ function resolvePromptDir(promptDir: string | undefined): string {
   return path.resolve(process.env.SHANNON_WORKER_ROOT ?? process.cwd(), promptDir);
 }
 
+export function resolveAgentSystemPromptOverride(promptName: string, overrideDir?: string): string | undefined {
+  const override = readPromptOverrideSync(promptName, overrideDir);
+  const sys = override?.system_prompt?.trim();
+  return sys && sys.length > 0 ? sys : undefined;
+}
+
 // Pure function: Load and interpolate prompt template
 export async function loadPrompt(
   promptName: string,
@@ -519,15 +580,27 @@ export async function loadPrompt(
       logger.info(`Using pipeline testing prompt: ${promptPath}`);
     }
 
-    if (!(await fs.pathExists(promptPath))) {
-      throw new PentestError(`Prompt file not found: ${promptPath}`, 'prompt', false, { promptName, promptPath });
+    const promptOverride = !pipelineTestingMode ? readPromptOverrideSync(promptName) : undefined;
+    let template: string;
+    if (promptOverride?.user_template !== undefined) {
+      template = promptOverride.user_template;
+    } else {
+      if (!(await fs.pathExists(promptPath))) {
+        throw new PentestError(`Prompt file not found: ${promptPath}`, 'prompt', false, { promptName, promptPath });
+      }
+      template = await fs.readFile(promptPath, 'utf8');
     }
 
-    // 2. Assign Playwright session based on agent name
+    // 2. Assign Playwright session based on agent name.
+    // An explicit PLAYWRIGHT_SESSION passed by the caller (instance-suffixed by the lane
+    // sharding) wins over the registry mapping, so concurrent instances of one prompt never
+    // share a browser session.
     const enhancedVariables: PromptVariables = { ...variables };
 
     const session = PLAYWRIGHT_SESSION_MAPPING[promptName as keyof typeof PLAYWRIGHT_SESSION_MAPPING];
-    if (session) {
+    if (variables.PLAYWRIGHT_SESSION) {
+      logger.info(`Prompt ${promptName} keeps explicit session ${variables.PLAYWRIGHT_SESSION}`);
+    } else if (session) {
       enhancedVariables.PLAYWRIGHT_SESSION = session;
       logger.info(`Assigned ${promptName} -> ${enhancedVariables.PLAYWRIGHT_SESSION}`);
     } else if (!isNonBrowserPrompt(promptName)) {
@@ -537,14 +610,20 @@ export async function loadPrompt(
       logger.warn(`Unknown agent ${promptName}, using fallback -> ${enhancedVariables.PLAYWRIGHT_SESSION}`);
     }
 
-    // 3. Read template file
-    let template = await fs.readFile(promptPath, 'utf8');
-
     // 4. Process @include directives
-    template = await processIncludes(template, promptsDir);
+    template = await processIncludes(template, promptsDir, !pipelineTestingMode);
 
     // 5. Interpolate variables and return final prompt
-    return await interpolateVariables(template, enhancedVariables, config, logger, basePromptsDir);
+    const rendered = await interpolateVariables(
+      template,
+      enhancedVariables,
+      config,
+      logger,
+      basePromptsDir,
+      pipelineTestingMode,
+    );
+    const systemOverride = !pipelineTestingMode ? resolveAgentSystemPromptOverride(promptName) : undefined;
+    return systemOverride ? `[SYSTEM INSTRUCTIONS]\n${systemOverride}\n[/SYSTEM INSTRUCTIONS]\n\n${rendered}` : rendered;
   } catch (error) {
     if (error instanceof PentestError) {
       throw error;

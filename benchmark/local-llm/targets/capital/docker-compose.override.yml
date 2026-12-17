@@ -1,0 +1,35 @@
+# Portable copy of the local validation override (paths are relative to the
+# Checkmarx/capital repo dir, i.e. the first -f file passed to docker compose).
+services:
+  backend:
+    restart: always
+    build:
+      context: .
+      dockerfile: ../backend.Dockerfile
+    environment:
+      SECRET_KEY: "capital-local-validation-secret-key"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  redis:
+    restart: always
+    build:
+      context: redis
+      dockerfile: Dockerfile
+
+  frontend:
+    restart: always
+    build:
+      context: frontend
+      dockerfile: ../frontend.Dockerfile
+    environment:
+      REACT_APP_BACKEND_URL: "http://host.docker.internal:8000/api"
+      DANGEROUSLY_DISABLE_HOST_CHECK: "true"
+      WDS_SOCKET_PORT: "0"
+    depends_on:
+      backend:
+        condition: service_healthy

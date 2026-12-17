@@ -37,7 +37,7 @@ export class SessionMutex {
   private locks: Map<string, Promise<void>> = new Map();
 
   // Chain onto the queue tail, then wait for predecessor to release. Guarantees FIFO ordering.
-  async lock(sessionId: string): Promise<UnlockFunction> {
+  async lock(sessionId: string, timeoutMs?: number): Promise<UnlockFunction> {
     // 1. Capture the current tail of the queue
     const prev = this.locks.get(sessionId) ?? Promise.resolve();
 
@@ -46,11 +46,7 @@ export class SessionMutex {
     const promise = new Promise<void>((r) => (resolve = r));
     this.locks.set(sessionId, promise);
 
-    // 3. Wait for predecessor to release
-    await prev;
-
-    // 4. Return unlock that releases the next waiter in the chain
-    return () => {
+    const release = (): void => {
       // Only delete the map entry if it still points at this call's own promise. If a later
       // lock() has already replaced it, this unlock is not the current tail, so leave the
       // newer entry alone; deleting unconditionally would drop a still-pending waiter.
@@ -59,5 +55,29 @@ export class SessionMutex {
       }
       resolve();
     };
+
+    // 3. Wait for predecessor to release (optionally bounded so hung holders cannot stall indefinitely)
+    if (timeoutMs === undefined) {
+      await prev;
+      return release;
+    }
+
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+      prev.then(() => false),
+      new Promise<boolean>((res) => {
+        timer = setTimeout(() => res(true), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (timedOut) {
+      // Keep strict mutual exclusion by releasing downstream queue waiters only once `prev` exits.
+      void prev.then(release, release);
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for workspace mutex ${sessionId}`);
+    }
+
+    // 4. Return unlock that releases the next waiter in the chain
+    return release;
   }
 }

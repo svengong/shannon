@@ -11,6 +11,7 @@ import { basename, resolve } from 'node:path';
 import { ApplicationFailure, CancelledFailure, Context, heartbeat } from '@temporalio/activity';
 import type { LogStream } from '../../../../audit/log-stream.js';
 import { WorkflowLogger } from '../../../../audit/workflow-logger.js';
+import { configureGlobalLlmGate } from '../../../llm-concurrency-gate.js';
 import { CapellaAgentError, capellaAgentExecutor } from '../../../pi/capella-agent-executor.js';
 import type {
   CapellaAgentExecutor,
@@ -36,6 +37,7 @@ import {
   SastContractError,
 } from '../errors.js';
 import { capellaSafeFailureMessage } from '../safe-failures.js';
+import { shardFailureKind } from '../shard-failures.js';
 import { runArchitectureStage, runPlanStage, runThreatModelStage } from '../stages/architecture.js';
 import { runExportStage } from '../stages/export.js';
 import { runResearchStage } from '../stages/research.js';
@@ -284,7 +286,7 @@ async function collectFiles(directory: string): Promise<string[]> {
 }
 
 /**
- * Fold the stage's ledger into a spend summary. `complete` requires a valid, matching
+ * Fold one activity execution's ledger across retries, excluding previous runs. `complete` requires a valid, matching
  * final record for every started one. `retried` reports whether more than one activity
  * attempt touched the stage; callers downgrade usageComplete on any retry because an
  * attempt that died mid-session cannot prove its spend was fully captured.
@@ -293,14 +295,18 @@ async function aggregateStageUsage(
   artifactRoot: string,
   inputFingerprint: string,
   stage: CapellaStage,
+  executionKey: string,
 ): Promise<StageUsageSummary> {
   const root = resolve(artifactRoot, '.usage', inputFingerprint, stage);
-  const files = await collectFiles(root);
+  const files = await collectFiles(resolve(root, executionKey));
   const started = files.filter((path) => path.endsWith('.started.json'));
   const final = files.filter((path) => path.endsWith('.final.json'));
-  const activityAttempts = files.filter((path) => path.endsWith('.activity-attempt.json'));
+  const activityAttempts = (await collectFiles(resolve(root, 'activity-attempts'))).filter(
+    (path) => basename(path).startsWith(executionKey + '-') && path.endsWith('.activity-attempt.json'),
+  );
   let usage = ZERO_CAPELLA_USAGE;
-  let complete = started.length === final.length;
+  const expectedFinals = new Set(started.map((path) => path.replace(/\.started\.json$/, '.final.json')));
+  let complete = activityAttempts.length > 0 && started.length === final.length;
   let retried = activityAttempts.length > 1;
 
   for (const path of activityAttempts.sort()) {
@@ -316,8 +322,8 @@ async function aggregateStageUsage(
         record.state !== 'activity-attempt' ||
         record.inputFingerprint !== inputFingerprint ||
         record.stage !== stage ||
-        typeof record.executionKey !== 'string' ||
-        !/^[0-9a-f]{32}$/.test(record.executionKey) ||
+        record.executionKey !== executionKey ||
+        basename(path) !== executionKey + '-' + String(record.attempt) + '.activity-attempt.json' ||
         !Number.isSafeInteger(record.attempt) ||
         Number(record.attempt) < 1
       ) {
@@ -333,12 +339,16 @@ async function aggregateStageUsage(
   for (const path of final.sort()) {
     try {
       const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
-      if (!isFinalUsageRecord(parsed, inputFingerprint, stage)) {
+      if (
+        !isFinalUsageRecord(parsed, inputFingerprint, stage) ||
+        parsed.executionKey !== executionKey ||
+        usageRecordPath(artifactRoot, parsed, 'final') !== path
+      ) {
         complete = false;
         continue;
       }
       usage = addUsage(usage, parsed.usage);
-      complete &&= parsed.complete;
+      complete &&= parsed.complete && expectedFinals.has(path);
     } catch {
       complete = false;
     }
@@ -504,10 +514,12 @@ function classifyActivityError(error: unknown): ClassifiedActivityError {
     };
   }
   // Anything unrecognized is presumed transient; the policy's attempt cap bounds the retries.
+  // The shard pool ranks failures with the same rule set (see shard-failures.ts), so the error it
+  // chooses out of a mixed set is the one this classification will actually act on.
   return {
     type: 'AgentExecutionError',
     code: capellaFailureCode(error, 'ACTIVITY_FAILURE'),
-    retryable: true,
+    retryable: shardFailureKind(error) !== 'terminal',
     message: capellaSafeFailureMessage('AgentExecutionError'),
   };
 }
@@ -547,6 +559,7 @@ async function runStageActivity<T, V>(
 ): Promise<CapellaActivityResult<V>> {
   const context = Context.current();
   const attempt = context.info.attempt;
+  const executionKey = sha256Parts(context.info.workflowExecution.runId, context.info.activityId).slice(0, 32);
   const signal = context.cancellationSignal;
   const policy = Object.values(CAPELLA_ACTIVITY_POLICIES).find((candidate) => candidate.stage === stage);
   const maximumAttempts = policy?.retry.maximumAttempts ?? attempt;
@@ -576,12 +589,15 @@ async function runStageActivity<T, V>(
     const initialCancellation = activityCancellation(signal.reason, signal);
     if (initialCancellation) throw initialCancellation;
 
+    if (input.globalLlmConcurrency !== undefined) {
+      configureGlobalLlmGate(input.globalLlmConcurrency);
+    }
+
     inputFingerprint = await stageInputFingerprint(input);
     const fallbackFailure = stage === 'export' ? (input as CapellaExportActivityInput).fallbackFailure : undefined;
     if (fallbackFailure !== undefined) {
       await recordRunFailure(input, inputFingerprint, fallbackFailure, true);
     }
-    const executionKey = sha256Parts(context.info.workflowExecution.runId, context.info.activityId).slice(0, 32);
     await writeActivityAttemptRecord(input.artifactRoot, {
       schemaVersion: USAGE_RECORD_SCHEMA_VERSION,
       state: 'activity-attempt',
@@ -600,8 +616,20 @@ async function runStageActivity<T, V>(
     const repositoryTools = await createCapellaRepositoryTools({
       repositoryRoot: input.repoPath,
       deniedPaths: [...input.codePathAvoids, ...CONFINEMENT_ONLY_DENIED_PATHS],
+      ...(input.codemapRef !== undefined && { codemapDir: input.codemapRef.dirPath }),
     });
-    const result = await run({ executor, repositoryTools, signal });
+    const isFinalAttempt = attempt >= maximumAttempts;
+    const startToCloseMs = context.info.startToCloseTimeoutMs ?? input.timeoutMs;
+    const deadlineMs = startedAt + startToCloseMs;
+    const result = await run({
+      executor,
+      repositoryTools,
+      signal,
+      attempt,
+      maximumAttempts,
+      isFinalAttempt,
+      deadlineMs,
+    });
     // Stage runners return only after they publish their artifact and run.json completion.
     // Later accounting or logging failures must not overwrite that terminal success, while
     // a failed cache verification before this point must still replace stale success state.
@@ -611,7 +639,7 @@ async function runStageActivity<T, V>(
     const completionCancellation = activityCancellation(signal.reason, signal);
     if (completionCancellation) throw completionCancellation;
 
-    const summary = await aggregateStageUsage(input.artifactRoot, inputFingerprint, stage);
+    const summary = await aggregateStageUsage(input.artifactRoot, inputFingerprint, stage, executionKey);
     // Heal run.json's per-stage figure, written from the successful attempt alone, to the
     // ledger aggregate that also counts any failed attempts of this stage.
     await recordStageUsageAccounting(input, inputFingerprint, stage, summary);
@@ -644,7 +672,7 @@ async function runStageActivity<T, V>(
     const classified = classifyActivityError(error);
     let summary: StageUsageSummary = { usage: ZERO_CAPELLA_USAGE, complete: true, retried: attempt > 1 };
     if (inputFingerprint) {
-      summary = await aggregateStageUsage(input.artifactRoot, inputFingerprint, stage).catch(() => ({
+      summary = await aggregateStageUsage(input.artifactRoot, inputFingerprint, stage, executionKey).catch(() => ({
         usage: ZERO_CAPELLA_USAGE,
         complete: false,
         retried: true,

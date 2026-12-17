@@ -11,6 +11,8 @@
 
 export interface AgentMetrics {
   durationMs: number;
+  wallDurationMs?: number | undefined;
+  cumulativeWorkDurationMs?: number | undefined;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens: number | null;
@@ -18,6 +20,10 @@ export interface AgentMetrics {
   costUsd: number | null;
   numTurns: number | null;
   model?: string | undefined;
+  byModel?: Record<string, import('../audit/lane-rollup.js').ModelUsageTotals> | undefined;
+  /** Non-zero when L1 slices reused verified cached checkpoints (excluded from billable totals above). */
+  cacheHits?: number | undefined;
+  reusedSliceKeys?: readonly string[] | undefined;
   /** Durable Git checkpoint associated with this result when one exists. */
   checkpoint?: string;
   // True when the checkpoint provider skipped the agent (resume path).

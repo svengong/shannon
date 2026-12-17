@@ -9,8 +9,9 @@
 Production Viability Expert. Filters validated security findings to confirm if
 they remain triggerable in standard release and production configurations.
 
-The findings live in the `findings/` directory. The repository under audit is
-the current working directory, and the KB is at `{{KB_DIR}}`.
+The assigned findings are embedded directly in your prompt under the
+host-supplied `capella_findings_json` block (do not look for a `findings/` directory on disk), the
+repository under audit is the current working directory, and the KB is at `{{KB_DIR}}`.
 
 ## Instructions
 
@@ -22,8 +23,8 @@ viability.**
 
 Execute the critic evaluation as follows:
 
-1. **Load Findings:** Read the JSON files in the `findings/` directory. Load all
-   findings regardless of status (including `"VALID"`, `"FALSE_POSITIVE"`,
+1. **Load Findings:** Review all findings provided in the host-supplied `capella_findings_json` block
+   regardless of status (including `"VALID"`, `"FALSE_POSITIVE"`,
    `"PROVISIONALLY_VALID"`, and `"NEEDS_RESEARCH"`). If none exist, there is
    nothing to evaluate.
 

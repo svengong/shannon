@@ -410,6 +410,7 @@ export interface WorkerOptions {
   config?: { hostPath: string; containerPath: string };
   modelsConfig?: { hostPath: string; containerPath: string };
   promptsDir?: string;
+  promptOverridesDir?: string;
   outputDir?: string;
   workspace: string;
   pipelineTesting?: boolean;
@@ -417,6 +418,11 @@ export interface WorkerOptions {
   authOnly?: boolean;
   validateModel?: boolean;
   piAuthHostPath?: string;
+  /**
+   * Re-create the worker as a poll-only attach to an execution that is already running.
+   * Used by the supervisor after a container loss: starting/resuming here would terminate it.
+   */
+  attachExisting?: boolean;
 }
 
 /**
@@ -424,7 +430,7 @@ export interface WorkerOptions {
  * When `opts.keepContainer` is true, omits `--rm` so the container persists for log inspection.
  */
 export function spawnWorker(opts: WorkerOptions): ChildProcess {
-  const args = ['run', '-d'];
+  const args = ['run', '-d', '--init'];
   if (!opts.keepContainer) {
     args.push('--rm');
   }
@@ -440,6 +446,10 @@ export function spawnWorker(opts: WorkerOptions): ChildProcess {
     '--label',
     `${WORKFLOW_ID_LABEL}=${opts.workflowId}`,
   );
+
+  if (opts.attachExisting === true) {
+    args.push('-e', 'SHANNON_WORKER_ATTACH=1');
+  }
 
   // Add host flag for Linux
   args.push(...addHostFlag());
@@ -476,6 +486,12 @@ export function spawnWorker(opts: WorkerOptions): ChildProcess {
     args.push('-v', `${opts.promptsDir}:/app/apps/worker/prompts:ro`);
   }
 
+  // Global hot-editable prompt overrides (mounted read-only inside worker container)
+  if (opts.promptOverridesDir && fs.existsSync(opts.promptOverridesDir)) {
+    args.push('-v', `${opts.promptOverridesDir}:/app/prompt-overrides:ro`);
+    args.push('-e', 'SHANNON_PROMPT_OVERRIDES_DIR=/app/prompt-overrides');
+  }
+
   if (opts.config) {
     args.push('-v', `${opts.config.hostPath}:${opts.config.containerPath}:ro`);
   }
@@ -504,6 +520,9 @@ export function spawnWorker(opts: WorkerOptions): ChildProcess {
   // container-wide setting, not a per-process one: every process here runs unfiltered,
   // the worker included — not just the browser automation that motivates it.
   args.push('--shm-size', '2gb', '--security-opt', 'seccomp=unconfined');
+  if (os.platform() === 'linux') {
+    args.push('--security-opt', 'apparmor=unconfined');
+  }
 
   // Image
   args.push(getWorkerImage(opts.version));

@@ -6,6 +6,7 @@
 
 import { fs, path } from 'zx';
 
+import { REPORT_EVIDENCE_INPUT_FILENAME } from './paths.js';
 import type { ActivityLogger } from './types/activity-logger.js';
 import type { AgentDefinition, AgentName, AgentValidator, PlaywrightSession, VulnType } from './types/index.js';
 import type { ReconciliationClass } from './types/reconciliation.js';
@@ -117,7 +118,7 @@ export const AGENTS: Readonly<Record<AgentName, AgentDefinition>> = Object.freez
     displayName: 'Report agent',
     prerequisites: ['injection-exploit', 'xss-exploit', 'auth-exploit', 'ssrf-exploit', 'authz-exploit'],
     promptTemplate: 'report-executive',
-    deliverableFilename: 'comprehensive_security_assessment_report.md',
+    deliverableFilename: REPORT_EVIDENCE_INPUT_FILENAME,
   },
 });
 
@@ -233,14 +234,14 @@ export const AGENT_VALIDATORS: Record<AgentName, AgentValidator> = Object.freeze
 
   // Executive report agent
   report: async (sourceDir: string, logger: ActivityLogger): Promise<boolean> => {
-    const reportFile = path.join(sourceDir, 'comprehensive_security_assessment_report.md');
+    const reportInputFile = path.join(sourceDir, REPORT_EVIDENCE_INPUT_FILENAME);
 
-    const reportExists = await fs.pathExists(reportFile);
+    const reportInputExists = await fs.pathExists(reportInputFile);
 
-    if (!reportExists) {
-      logger.error('Missing required deliverable: comprehensive_security_assessment_report.md');
+    if (!reportInputExists) {
+      logger.error(`Missing required report input deliverable: ${REPORT_EVIDENCE_INPUT_FILENAME}`);
     }
 
-    return reportExists;
+    return reportInputExists;
   },
 });

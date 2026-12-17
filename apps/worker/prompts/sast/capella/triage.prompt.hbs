@@ -24,4 +24,14 @@ The repository under audit is the current working directory.
 Sweep the files listed above. Each file should only get a fast classification:
 `{"potentially_flawed": true/false, "reason": "..."}`.
 
+### Triage Policy (High-Recall Upstream Gate)
+Triage is ONLY a fast upstream filter — subsequent Deep Audit, Review, Critic, and Confirm stages eliminate false positives. Err on the side of flagging (`potentially_flawed: true`) rather than silently dropping real attack surface:
+
+- Flag `potentially_flawed: true` for ANY production file that:
+  - Parses or routes external input (HTTP/REST routes, GraphQL schemas/resolvers, RPC, WebSockets, uploads, file/media downloaders);
+  - Enforces or touches authentication, authorization, tenancy/ownership checks, session/cookie/token handling, or cryptography/hashing;
+  - Builds database/ORM queries, executes subprocesses, constructs filesystem paths, or issues outbound HTTP requests;
+  - Serves static/uploaded files (MIME/XSS risk) or renders dynamic HTML/templates.
+- Reserve `potentially_flawed: false` for clear structural non-exposure (pure static constants, auto-generated schema types, trivial logging helpers, or pure presentational UI components with zero dangerous sinks or security boundaries).
+
 Return the list of classifications, keyed by file path, as your structured output.

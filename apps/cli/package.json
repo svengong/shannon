@@ -17,6 +17,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@shannon/contracts": "workspace:*",
     "@clack/prompts": "^1.1.0",
     "@temporalio/client": "1.15.0",
     "chokidar": "^5.0.0",

@@ -12,3 +12,5 @@ CRITICAL RULES:
 - _sastId MUST be copied exactly from the input finding. It is the join key — never invent, renumber, or omit it.
 
 SAST FINDINGS:
+
+@include(shared/_coverage-misc.txt)

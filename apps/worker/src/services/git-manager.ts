@@ -7,22 +7,23 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { $ } from 'zx';
 import type { ActivityLogger } from '../types/activity-logger.js';
 import { ErrorCode } from '../types/errors.js';
+import {
+  hasActiveWorkspaceLocks,
+  runCommandUnderActiveWorkspaceLock,
+  WorkspaceLockLostError,
+} from '../utils/workspace-lock.js';
 import { PentestError } from './error-handling.js';
 
 /**
  * Check if a directory is a git repository.
  * Returns true if the directory contains a .git folder or is inside a git repo.
+ * Propagates {@link WorkspaceLockLostError} so lock loss never masquerades as a non-git directory.
  */
 export async function isGitRepository(dir: string): Promise<boolean> {
-  try {
-    await $`cd ${dir} && git rev-parse --git-dir`.quiet();
-    return true;
-  } catch {
-    return false;
-  }
+  const result = await runGitCommandOutcome(['git', 'rev-parse', '--git-dir'], dir, 'check git repository');
+  return result.exitCode === 0;
 }
 
 interface GitOperationResult {
@@ -164,6 +165,14 @@ const gitSemaphore = new GitSemaphore();
 // without re-acquiring the semaphore and deadlocking on itself.
 const gitLockContext = new AsyncLocalStorage<boolean>();
 
+/** Raised when `withGitRepoLock` is requested inside an active `withWorkspaceLock` (inverting lock order). */
+export class LockOrderViolationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LockOrderViolationError';
+  }
+}
+
 /**
  * Run an operation while holding the repo-wide git lock. Reentrant: a nested
  * call inside an already-locked context runs immediately instead of blocking.
@@ -171,6 +180,11 @@ const gitLockContext = new AsyncLocalStorage<boolean>();
 export async function withGitRepoLock<T>(operation: () => Promise<T>): Promise<T> {
   if (gitLockContext.getStore()) {
     return operation();
+  }
+  if (hasActiveWorkspaceLocks()) {
+    throw new LockOrderViolationError(
+      'Lock-ordering violation: withGitRepoLock must be acquired outer to withWorkspaceLock to prevent deadlocks.',
+    );
   }
 
   await gitSemaphore.acquire();
@@ -242,6 +256,38 @@ export async function executeGitCommandWithRetry(
     { maxRetries, description },
     ErrorCode.GIT_CHECKPOINT_FAILED,
   );
+}
+
+/** The outcome of one git command, including failures git reported normally. */
+export interface GitCommandOutcome {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+}
+
+/**
+ * Run one git command without throwing, preserving stderr and the exit code.
+ *
+ * `executeGitCommandWithRetry` throws so a failed write stops a pipeline, which is right for writes.
+ * A caller that reads published state must instead tell "there is nothing there" apart from "the read
+ * itself failed": those two lead to opposite decisions, and a thrown error collapses both into one.
+ */
+export async function runGitCommandOutcome(
+  commandArgs: readonly string[],
+  sourceDir: string,
+  description: string,
+): Promise<GitCommandOutcome> {
+  const [cmd, ...args] = commandArgs;
+  if (!cmd) {
+    throw new Error(`No command supplied for ${description}`);
+  }
+  const run = () => runCommandForBytes(sourceDir, cmd, args);
+  const result = await (gitLockContext.getStore() ? run() : withGitRepoLock(run));
+  return {
+    stdout: result.stdout.toString('utf8'),
+    stderr: result.stderr.trim(),
+    exitCode: result.exitCode,
+  };
 }
 
 // Filter paths to those present in the HEAD tree, so a subsequent
@@ -324,6 +370,9 @@ export async function rollbackGitWorkspace(
     );
     return { success: true };
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) {
+      throw error;
+    }
     const errMsg = error instanceof Error ? error.message : String(error);
     logger.error(`Rollback failed after retries: ${errMsg}`);
     return {
@@ -387,6 +436,9 @@ export async function createGitCheckpoint(
     }
     return result;
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) {
+      throw error;
+    }
     const result = toErrorResult(error);
     logger.warn(`Checkpoint creation failed after retries: ${result.error?.message}`);
     return result;
@@ -398,6 +450,7 @@ export async function commitGitSuccess(
   description: string,
   logger: ActivityLogger,
   paths?: readonly string[],
+  options?: { readonly commitMessage?: string },
 ): Promise<GitOperationResult> {
   // Skip git operations if not a git repository
   if (!(await isGitRepository(sourceDir))) {
@@ -410,8 +463,9 @@ export async function commitGitSuccess(
     const result = await withGitRepoLock(async (): Promise<GitOperationResult> => {
       const changes = await stageChanges(sourceDir, 'staging changes for success commit', paths);
 
+      const commitMessage = options?.commitMessage ?? `✅ ${description}: completed successfully`;
       await executeGitCommandWithRetry(
-        ['git', 'commit', '-m', `✅ ${description}: completed successfully`, '--allow-empty'],
+        ['git', 'commit', '-m', commitMessage, '--allow-empty'],
         sourceDir,
         'creating success commit',
       );
@@ -433,6 +487,9 @@ export async function commitGitSuccess(
     );
     return result;
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) {
+      throw error;
+    }
     const result = toErrorResult(error);
     logger.warn(`Success commit failed after retries: ${result.error?.message}`);
     return result;
@@ -539,7 +596,10 @@ export async function getGitCommitHash(sourceDir: string): Promise<string | null
   try {
     const result = await executeGitCommandWithRetry(['git', 'rev-parse', 'HEAD'], sourceDir, 'read HEAD commit');
     return result.stdout.trim();
-  } catch {
+  } catch (error) {
+    if (error instanceof WorkspaceLockLostError) {
+      throw error;
+    }
     return null;
   }
 }
@@ -547,7 +607,11 @@ export async function getGitCommitHash(sourceDir: string): Promise<string | null
 /** Return whether one commit is an ancestor of or equal to another. */
 export async function isAncestor(ancestor: string, descendant: string, sourceDir: string): Promise<boolean> {
   return withGitRepoLock(async () => {
-    const result = await $`cd ${sourceDir} && git merge-base --is-ancestor ${ancestor} ${descendant}`.nothrow().quiet();
+    const result = await runGitCommandOutcome(
+      ['git', 'merge-base', '--is-ancestor', ancestor, descendant],
+      sourceDir,
+      'check git ancestry',
+    );
     return result.exitCode === 0;
   });
 }
@@ -559,13 +623,19 @@ interface CommandBytesResult {
 }
 
 // NOTE: Decode only the concatenated stdout; decoding per chunk corrupts multi-byte characters split across chunks.
-function runCommandForBytes(cwd: string, cmd: string, args: readonly string[]): Promise<CommandBytesResult> {
+async function runCommandForBytes(cwd: string, cmd: string, args: readonly string[]): Promise<CommandBytesResult> {
+  const effectiveArgs = cmd === 'git' ? ['-c', 'gc.auto=0', ...args] : args;
+  const lockExecResult = await runCommandUnderActiveWorkspaceLock(cwd, cmd, effectiveArgs);
+  if (lockExecResult !== null) {
+    return lockExecResult;
+  }
+
   return new Promise((resolve) => {
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;
 
-    const child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, effectiveArgs, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
 
@@ -691,7 +761,11 @@ export async function readCommittedFile(sourceDir: string, relPath: string): Pro
 /** Read one Git blob identity from `HEAD` without collapsing transient failure into absence. */
 export async function blobShaFromHead(sourceDir: string, relPath: string): Promise<CommittedBlobResult> {
   return withGitRepoLock(async () => {
-    const result = await $`cd ${sourceDir} && git rev-parse ${`HEAD:${relPath}`}`.nothrow().quiet();
+    const result = await runGitCommandOutcome(
+      ['git', 'rev-parse', `HEAD:${relPath}`],
+      sourceDir,
+      'read committed blob identity',
+    );
     if (result.exitCode === 0) {
       return { state: 'present', sha: result.stdout.trim() };
     }

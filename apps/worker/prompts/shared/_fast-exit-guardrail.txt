@@ -1,0 +1,21 @@
+<evidence_based_fast_exit_protocol>
+Distinguish strictly between **Source-Proven Structural Defenses** and **Heuristic/Filter Defenses**:
+
+1. **FAST-EXIT ALLOWED (<= 3 probes) — Source-Proven Structural Defense:**
+   You MAY immediately conclude a hypothesis is `FALSE_POSITIVE` / `NOT_EXPLOITABLE` WITHOUT exhaustive payload sweeps ONLY when you have BOTH:
+   (a) **Direct Full-Code Proof** (read the actual sink, template/ORM call, framework config, and caller chain directly with `read` — NOT from a summary) proving a structural defense with zero bypassable sinks along the path:
+       - **XSS:** Output renders strictly inside HTML text or a quoted HTML attribute with autoescaping provably ENABLED (e.g., Jinja2 `autoescape=True`, React JSX text, Go `html/template`), ZERO `|safe` / `Markup()` / `dangerouslySetInnerHTML` / raw JS string / `href=` sinks along the path, AND 1-2 canary probes confirm `<>"'` are HTML-entity encoded verbatim in the live response.
+       - **SQLi:** Every dynamic value in the query uses strict parameterized binding (`?` / `$1`) OR strict server-side type coercion (`int()`, `strconv.Atoi`, UUID regex) before reaching the query builder, with zero string concatenation, zero dynamic column/table/ORDER BY interpolation, and zero inline string conditions (e.g., GORM `db.Find(&m, stringVar)`).
+       - **AuthZ / Auth / SSRF:** Server-side enforcement (ownership/role check, constant-time verify, or strict host/IP allowlist + DNS resolution check) runs fail-closed before any read/write side effect, with no alternate route, resolver edge, or client-side-only gate.
+   (b) **Live Confirmation:** At least 1-2 clean canary requests confirm runtime behavior matches the source code (no hidden reverse-proxy rewrite, debug template, or secondary sink).
+
+2. **FAST-EXIT FORBIDDEN — Heuristic Defenses & Blind Oracles, WITH Dead-End Short-Circuit:**
+   Do NOT fast-exit when the defense is a WAF, regex blocklist, partial sanitizer, CSP header, rate limit, OR when the sink is structurally vulnerable in source code (e.g., string-concatenated SQL, raw command execution, missing ownership check, client-side-only check) even if initial probes show no visible reflection (e.g., **blind/time/OOB SQLi**, **second-order XSS**, **race conditions**, **multi-step auth/token bypass**).
+   - State the specific new mechanism (encoding/context/timing/oracle/state-transition) before each escalation batch.
+   - **Dead-End Short-Circuit (STOP IMMEDIATELY):** Once a single item hits a verified dead end — EITHER via Rule 1 (Source-Proven Structural Defense + 1-2 canary probes) OR after **2-3 consecutive genuinely distinct bypass mechanisms** fail against the same endpoint with identical unchanged defense behavior AND a direct full-file code check (`read(path, offset, limit)` on the handler + middleware) confirms no alternate route, child resolver, or secondary sink — **STOP IMMEDIATELY on that item**:
+     - Skip all remaining workflow stages, sub-tasks, and escalation levels for that dead item; do NOT spawn `task` scripts or Playwright browsers for it.
+     - Record `FALSE_POSITIVE` (security control held) or `blocked` (external operational constraint) and move directly to the next queue item.
+   - **Precedence:** This protocol **supersedes** any general workflow wording about completing every step/stage for a single dead item — every assigned queue item must reach a clear verdict, NOT every dead stage.
+3. **Preserve Shared Target State (Non-Destructive Proof):**
+   Whenever you mutate shared application state to prove a vulnerability (e.g., renaming an account/company, toggling roles or feature levels, changing passwords), IMMEDIATELY restore the original record right after capturing verification evidence so concurrent sibling agents or later tests never break on altered credentials/state.
+</evidence_based_fast_exit_protocol>

@@ -6,19 +6,22 @@
 
 /** Durable, queue-only producer seeding for the analysis-less `miscellaneous` class. */
 
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, rename, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   commitExactPaths,
   ExactPathCommitMismatchError,
   gitBlobShaForContents,
   lastCommitForPathAtHead,
+  LockOrderViolationError,
   readCommittedFile,
   restorePathsFromHead,
   withGitRepoLock,
 } from '../../services/git-manager.js';
 import type { ActivityLogger } from '../../types/activity-logger.js';
+import { atomicWrite } from '../../utils/file-io.js';
+import { WorkspaceLockHelperUnavailableError, WorkspaceLockLostError } from '../../utils/workspace-lock.js';
 import { PublicationConflictError, ReconciliationError, ReconciliationIoError } from './artifact-store.js';
 import { isManifestCoherent, readPublishedManifest } from './manifest.js';
 import { exploitationQueuePath, reconciliationManifestPath, sastProvenancePath } from './prepare.js';
@@ -61,17 +64,6 @@ async function rejectQueueSymlink(deliverablesDir: string, queuePath: string): P
     if (isErrno(error, 'ENOENT')) return;
     if (error instanceof ReconciliationError) throw error;
     throw new ReconciliationIoError('Unable to inspect the miscellaneous producer-queue destination');
-  }
-}
-
-async function writeQueueReplacingEntry(absolutePath: string): Promise<void> {
-  const temporaryPath = `${absolutePath}.tmp-${randomUUID()}`;
-  try {
-    await writeFile(temporaryPath, CANONICAL_EMPTY_MISCELLANEOUS_QUEUE, { flag: 'wx' });
-    await rename(temporaryPath, absolutePath);
-  } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
-    throw error;
   }
 }
 
@@ -173,8 +165,15 @@ export async function seedEmptyProducerQueue(args: SeedEmptyProducerQueueArgs): 
 
     await rejectQueueSymlink(args.deliverablesDir, queuePath);
     try {
-      await writeQueueReplacingEntry(path.join(args.deliverablesDir, queuePath));
-    } catch {
+      await atomicWrite(path.join(args.deliverablesDir, queuePath), CANONICAL_EMPTY_MISCELLANEOUS_QUEUE);
+    } catch (error) {
+      if (
+        error instanceof WorkspaceLockLostError ||
+        error instanceof LockOrderViolationError ||
+        error instanceof WorkspaceLockHelperUnavailableError
+      ) {
+        throw error;
+      }
       await restorePathsFromHead(args.deliverablesDir, [queuePath]);
       throw new ReconciliationIoError('Unable to write the canonical miscellaneous producer queue');
     }
@@ -190,6 +189,13 @@ export async function seedEmptyProducerQueue(args: SeedEmptyProducerQueueArgs): 
       );
       commitHash = committed.commitHash;
     } catch (error) {
+      if (
+        error instanceof WorkspaceLockLostError ||
+        error instanceof LockOrderViolationError ||
+        error instanceof WorkspaceLockHelperUnavailableError
+      ) {
+        throw error;
+      }
       await restorePathsFromHead(args.deliverablesDir, [queuePath]);
       if (error instanceof ExactPathCommitMismatchError) {
         throw new PublicationConflictError('Miscellaneous seed staged path set differs from its queue-only contract');

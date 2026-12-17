@@ -18,6 +18,7 @@ import { RenumberError, writeAndCommitExactFiles } from './exact-output-commit.j
 import { renderExploitDeliverable } from './exploit-renderer.js';
 import { severityRank } from './finding-order.js';
 import { readCommittedFile } from './git-manager.js';
+import { laneReceiptPath } from './lane-receipt.js';
 
 function divergence(checkCode: string, vulnerabilityClass: ReconciliationClass): never {
   throw new RenumberError('key-set-divergence', false, { checkCode, vulnerabilityClass });
@@ -220,6 +221,7 @@ export function renumberedSastProvenancePath(vulnerabilityClass: ReconciliationC
 export interface RenumberProducts extends RenumberMap {
   readonly evidenceMarkdown: string;
   readonly provenance?: SastProvenanceFile;
+  readonly updatedReceipt?: Record<string, unknown>;
 }
 
 function parseProvenance(value: unknown, vulnerabilityClass: ReconciliationClass): SastProvenanceFile {
@@ -359,10 +361,43 @@ export async function computeRenumber(
     '*No vulnerabilities were available in the queue for exploitation.*',
     '*No vulnerabilities were confirmed during exploitation.*',
   );
+  // Keep any committed sharded lane receipt cryptographically coherent with the renumbered
+  // evidence markdown while verifying the prior committed collector/evidence digests match first.
+  let updatedReceipt: Record<string, unknown> | undefined;
+  const receiptRead = await readCommittedFile(dir, laneReceiptPath(vulnerabilityClass));
+  if (receiptRead.state === 'present') {
+    try {
+      const parsed = JSON.parse(receiptRead.contents) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.schemaVersion === 2 &&
+        parsed.vulnClass === vulnerabilityClass &&
+        typeof parsed.collectorSha256 === 'string' &&
+        typeof parsed.evidenceSha256 === 'string' &&
+        parsed.collectorSha256 === sha256(collectorRead.contents)
+      ) {
+        const priorEvidenceRead = await readCommittedFile(dir, exploitationEvidencePath(vulnerabilityClass));
+        const priorEvidenceHash =
+          priorEvidenceRead.state === 'present' ? sha256(priorEvidenceRead.contents) : undefined;
+        const priorMatchesReceipt =
+          priorEvidenceHash !== undefined &&
+          (priorEvidenceHash === parsed.evidenceSha256 ||
+            (typeof parsed.renumberedEvidenceSha256 === 'string' &&
+              priorEvidenceHash === parsed.renumberedEvidenceSha256));
+        if (priorMatchesReceipt) {
+          updatedReceipt = { ...parsed, renumberedEvidenceSha256: sha256(evidenceMarkdown) };
+        }
+      }
+    } catch {
+      // Leave malformed/foreign receipt untouched.
+    }
+  }
   return {
     ...map,
     evidenceMarkdown,
     ...(sparseProvenance !== undefined && { provenance: remapSastProvenance(sparseProvenance, map.oldToNew) }),
+    ...(updatedReceipt !== undefined && { updatedReceipt }),
   };
 }
 
@@ -395,6 +430,14 @@ export function renumberOutputFiles(
           {
             relPath: renumberedSastProvenancePath(vulnerabilityClass),
             contents: `${JSON.stringify(products.provenance, null, 2)}\n`,
+          },
+        ]),
+    ...(products.updatedReceipt === undefined
+      ? []
+      : [
+          {
+            relPath: laneReceiptPath(vulnerabilityClass),
+            contents: `${JSON.stringify(products.updatedReceipt, null, 2)}\n`,
           },
         ]),
   ];

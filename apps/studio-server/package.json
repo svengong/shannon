@@ -1,0 +1,22 @@
+{
+  "name": "@shannon/studio-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./dist/server.js",
+    "./dispatcher": "./dist/dispatcher.js",
+    "./run-store": "./dist/run-store.js",
+    "./runner": "./dist/runner.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@shannon/contracts": "workspace:*",
+    "@shannon/worker": "workspace:*"
+  }
+}

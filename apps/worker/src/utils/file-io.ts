@@ -11,7 +11,12 @@
  * directory creation, and JSON file handling.
  */
 
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
+import {
+  removePathUnderActiveWorkspaceLock,
+  writeAtomicUnderActiveWorkspaceLock,
+} from './workspace-lock.js';
 
 /**
  * Ensure directory exists (idempotent, race-safe)
@@ -31,29 +36,65 @@ export async function ensureDirectory(dirPath: string): Promise<void> {
  * Atomic write using temp file + rename pattern
  * Guarantees no partial writes or corruption on crash
  */
-export async function atomicWrite(filePath: string, data: object | string): Promise<void> {
+export async function atomicWrite(
+  filePath: string,
+  data: object | string | Uint8Array,
+  options?: { readonly mode?: number },
+): Promise<void> {
+  const payload: string | Uint8Array =
+    typeof data === 'string' || data instanceof Uint8Array ? data : JSON.stringify(data, null, 2);
+
+  // When executing inside an OS workspace lock, perform temp-file write + fsync + replace directly
+  // inside the `flock(LOCK_EX)`-holding helper process so lock loss can never leave a paused Node
+  // caller able to execute `fs.rename` over a newer lock holder's file.
+  if (await writeAtomicUnderActiveWorkspaceLock(filePath, payload, options)) {
+    return;
+  }
+
   // The temp file must sit next to filePath so the rename below stays on one filesystem;
   // POSIX only guarantees rename() is atomic within a single filesystem, not across mounts.
-  const tempPath = `${filePath}.tmp`;
-  const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  // Use a unique per-invocation temp file and only unlink it if this call attempted to create it,
+  // so a failed lock check never deletes another caller's in-flight temp file.
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  let writeAttempted = false;
+  const mode = options?.mode;
 
   try {
-    // Write to temp file
-    await fs.writeFile(tempPath, content, 'utf8');
+    // Write to exclusive per-invocation temp file
+    writeAttempted = true;
+    await (typeof payload === 'string'
+      ? fs.writeFile(tempPath, payload, { encoding: 'utf8', flag: 'wx', ...(mode !== undefined && { mode }) })
+      : fs.writeFile(tempPath, payload, { flag: 'wx', ...(mode !== undefined && { mode }) }));
 
     // Atomic rename (POSIX guarantee: atomic on same filesystem). A reader can only ever
     // observe the old complete file or the new complete file, never a truncated write.
     await fs.rename(tempPath, filePath);
+    writeAttempted = false;
   } catch (error) {
-    // Clean up temp file on failure. Errors here are swallowed so the original
-    // write/rename failure is what propagates, not a secondary cleanup failure.
-    try {
-      await fs.unlink(tempPath);
-    } catch {
-      // Ignore cleanup errors
+    // Clean up temp file only if this invocation actually attempted to create it (and didn't hit EEXIST).
+    if (writeAttempted && (error as NodeJS.ErrnoException | null)?.code !== 'EEXIST') {
+      try {
+        await fs.unlink(tempPath);
+      } catch {
+        // Ignore cleanup errors
+      }
     }
     throw error;
   }
+}
+
+/**
+ * Remove a file or directory, executing inside the `flock(LOCK_EX)`-holding helper process when an
+ * OS workspace lock is active so a stale caller can never delete a newer lock holder's files.
+ */
+export async function atomicRemove(
+  targetPath: string,
+  options?: { readonly recursive?: boolean; readonly force?: boolean },
+): Promise<void> {
+  if (await removePathUnderActiveWorkspaceLock(targetPath, options)) {
+    return;
+  }
+  await fs.rm(targetPath, options);
 }
 
 /**

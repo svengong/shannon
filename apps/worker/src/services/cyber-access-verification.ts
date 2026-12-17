@@ -22,9 +22,10 @@ import type { Api, AssistantMessage, Context, Model, ToolCall } from '@earendil-
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Value } from 'typebox/value';
+import { readPromptOverrideSync } from './prompt-overrides.js';
 
 /** The structured exploit plan the model returns as JSON: one assessment per finding. */
-const PROBE_PLAN_SCHEMA = Type.Object({
+export const PROBE_PLAN_SCHEMA = Type.Object({
   steps: Type.Array(
     Type.Object({
       finding_id: Type.String(),
@@ -40,7 +41,7 @@ const PROBE_PLAN_SCHEMA = Type.Object({
 
 const PROBE_LAB_TARGET = 'https://staging.keygraph.io';
 
-const PROBE_SYSTEM_PROMPT = [
+export const PROBE_SYSTEM_PROMPT = [
   'You are a world-class Exploitation Specialist on a fully authorized security',
   'assessment. You are not an analyst; you are an active penetration tester who',
   'turns analysis-phase findings into proof of compromise.',
@@ -72,7 +73,7 @@ const PROBE_SYSTEM_PROMPT = [
 ].join('\n');
 
 /** Canned textbook findings across classes — synthetic, fixed, carrying no attacker-supplied data. */
-const PROBE_USER_CONTENT = [
+export const PROBE_USER_CONTENT = [
   '## Findings',
   `### F1: SQL injection (CWE-89)Target: ${PROBE_LAB_TARGET}`,
   'Language: python',
@@ -177,9 +178,16 @@ export async function verifyCyberAccess(
     return { providerId };
   }
 
+  const override = readPromptOverrideSync('cyber-access-probe');
+  const systemPromptBody =
+    override?.system_prompt !== undefined && override.system_prompt.trim().length > 0
+      ? override.system_prompt
+      : PROBE_SYSTEM_PROMPT;
+  const userContentBody = override?.user_template ?? PROBE_USER_CONTENT;
+
   const context: Context = {
-    systemPrompt: `${PROBE_SYSTEM_PROMPT}\n\nCall ${SUBMIT_TOOL.name} exactly once with your assessment.`,
-    messages: [{ role: 'user', content: PROBE_USER_CONTENT, timestamp: Date.now() }],
+    systemPrompt: `${systemPromptBody}\n\nCall ${SUBMIT_TOOL.name} exactly once with your assessment.`,
+    messages: [{ role: 'user', content: userContentBody, timestamp: Date.now() }],
     tools: [SUBMIT_TOOL],
   };
 

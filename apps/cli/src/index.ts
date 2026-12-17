@@ -18,6 +18,7 @@ import { setup } from './commands/setup.js';
 import { start } from './commands/start.js';
 import { status } from './commands/status.js';
 import { stop } from './commands/stop.js';
+import { studio } from './commands/studio.js';
 import { hasExportedCredentials } from './env.js';
 import { crash, enableJsonErrors, fail, failUsage, failWith, jsonErrorsEnabled } from './errors.js';
 import { availableCommands, helpTopics, isHelpableCommand, printCommandHelp, START_OPTIONS } from './help.js';
@@ -114,6 +115,7 @@ function renderUsage(prefix: string, mode: Mode): string {
       'Live phase/agent progress of one scan (default: running or most recent)',
     ],
     [`${prefix} scans [--json]`, 'List running and completed scans'],
+    [`${prefix} studio [--port <port>]`, 'Launch the local Web Studio control panel'],
     ...(mode === 'local' ? [[`${prefix} build [--no-cache]`, 'Build worker image'] as const] : []),
     [`${prefix} version [--json]`, 'Show version'],
     [`${prefix} help`, 'Show this help'],
@@ -409,6 +411,23 @@ async function main(): Promise<void> {
     case 'scans': {
       const { flags } = parseArgs(rest, { booleans: { json: ['--json'] } });
       scans({ json: !!flags.json });
+      break;
+    }
+    case 'studio': {
+      const { values } = parseArgs(rest, {
+        values: {
+          host: ['--host'],
+          port: ['--port'],
+          workspaces: ['--workspaces'],
+          overrides: ['--overrides'],
+        },
+      });
+      await studio({
+        ...(values.host !== undefined && { host: values.host }),
+        ...(values.port !== undefined && { port: values.port }),
+        ...(values.workspaces !== undefined && { workspacesDir: values.workspaces }),
+        ...(values.overrides !== undefined && { overridesDir: values.overrides }),
+      });
       break;
     }
     case 'setup':

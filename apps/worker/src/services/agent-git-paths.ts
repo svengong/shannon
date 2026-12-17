@@ -46,6 +46,13 @@ export function getAgentGitPaths(agentName: AgentName): string[] {
   if (exploitCollectorPath !== undefined) {
     paths.push(exploitCollectorPath);
   }
+  // Pre-recon persists discovered API schema copies under `.shannon/deliverables/schemas/` and
+  // shared codemap outputs under `.shannon/deliverables/codemap/`; recon can enrich `codemap/` too.
+  if (agentName === 'pre-recon') {
+    paths.push('schemas', 'codemap');
+  } else if (agentName === 'recon') {
+    paths.push('codemap');
+  }
   // The report agent owns only its provisional markdown input and structured JSON. Canonical
   // Markdown/SARIF ownership transfers to the finalization transaction after report completion.
   if (agentName === 'report') {

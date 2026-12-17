@@ -19,6 +19,8 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { type LoggableAgentName, normalizeSemanticLabel } from '../../audit/safe-fields.js';
+import type { LaneInstance } from '../../types/lane-instance.js';
+import { SYMBOL_NAVIGATION_TOOL_NAMES } from '../../services/codemap/symbol-tools.js';
 import { PI_RETRY_SETTINGS } from './retry-settings.js';
 import { PI_THINKING_LEVEL } from './thinking-level.js';
 import { TraceEmitter } from './trace-emitter.js';
@@ -30,9 +32,19 @@ export interface TaskToolContext {
   readonly modelRuntime: ModelRuntime;
   readonly createResourceLoader: () => Promise<ResourceLoader>;
   readonly parentAgentName: LoggableAgentName;
+  readonly parentLaneInstance?: LaneInstance | undefined;
   readonly workflowLogPath?: string | undefined;
   readonly onDelegationStart?: ((child: string) => Promise<void>) | undefined;
   readonly cancellationSignal?: AbortSignal | undefined;
+  /**
+   * Tools that replace the child's built-in file/shell tools by name.
+   *
+   * A child session runs in the same process as its parent, so it inherits the parent's filesystem
+   * view. Without this, a lane instance's confined tool set would stop at the parent and a
+   * sub-agent's `bash` would reach everything the enclosure hid.
+   */
+  readonly childToolOverrides?: readonly ToolDefinition[] | undefined;
+  readonly readOnly?: boolean | undefined;
   readonly onUsage?: (usage: {
     readonly cost: number;
     readonly inputTokens: number;
@@ -46,8 +58,18 @@ export interface TaskToolContext {
 // and every collector/submit tool (structured output stays owned by the top-level agent session
 // that the workflow reads back). A child session gets only plain file and shell access.
 const CHILD_TOOLS = ['read', 'grep', 'find', 'ls', 'write', 'bash'];
+const CHILD_READ_ONLY_TOOLS = ['read', 'grep', 'find', 'ls', 'bash'];
 const CHILD_FAILURE_TEXT = '[Sub-agent task failed before completion]';
 const CHILD_CANCELLED_TEXT = '[Sub-agent task was cancelled]';
+const TASK_MAX_TURNS_ENV = 'SHANNON_TASK_MAX_TURNS';
+const DEFAULT_CHILD_MAX_TURNS = 25;
+
+function resolveChildMaxTurns(): number {
+  const raw = process.env[TASK_MAX_TURNS_ENV]?.trim();
+  if (!raw) return DEFAULT_CHILD_MAX_TURNS;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : DEFAULT_CHILD_MAX_TURNS;
+}
 
 function textResult(text: string) {
   return { content: [{ type: 'text' as const, text }], details: undefined };
@@ -106,22 +128,36 @@ export function createTaskTool(config: TaskToolContext): ToolDefinition {
       // Assign the identity synchronously, before any await, so concurrent siblings can't race.
       const child = nameChild(params.description);
       const emitter = logPath
-        ? new TraceEmitter(logPath, { kind: 'child', parent: config.parentAgentName, child })
+        ? new TraceEmitter(logPath, {
+            kind: 'child',
+            parent: config.parentAgentName,
+            child,
+            ...(config.parentLaneInstance !== undefined && { instance: config.parentLaneInstance }),
+          })
         : undefined;
       const startedAt = Date.now();
+      if (config.cancellationSignal?.aborted) {
+        await config.onDelegationStart?.(child);
+        emitter?.sessionFailure('CANCELLED', Date.now() - startedAt);
+        await emitter?.flush();
+        return textResult(CHILD_CANCELLED_TEXT);
+      }
 
       // The parent's emitter first writes the raw task invocation, then this delegation
       // record. Awaiting it prevents the child emitter from overtaking its lineage start.
       await config.onDelegationStart?.(child);
 
       const agentDir = getAgentDir();
+      const maxChildTurns = resolveChildMaxTurns();
       let subSession: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
-      let resultText = '';
+      let lastTurnText = '';
       let subCost = 0;
       let turns = 0;
       let operations = 0;
       let failed = false;
       let fatalFailure = false;
+      let hitTurnCap = false;
+      let lastStopReason: string | undefined;
 
       const abortChildSession = (): void => {
         void subSession?.abort().catch(() => {
@@ -132,13 +168,26 @@ export function createTaskTool(config: TaskToolContext): ToolDefinition {
 
       try {
         const resourceLoader = await config.createResourceLoader();
+        const extraChildToolNames = (config.childToolOverrides ?? [])
+          .map((tool) => tool.name)
+          .filter(
+            (name) =>
+              name === 'glob' ||
+              name === 'read_tool_output' ||
+              (SYMBOL_NAVIGATION_TOOL_NAMES as readonly string[]).includes(name),
+          );
+        const childTools = Array.from(
+          new Set([...(config.readOnly ? CHILD_READ_ONLY_TOOLS : CHILD_TOOLS), ...extraChildToolNames]),
+        );
         ({ session: subSession } = await createAgentSession({
           cwd: config.cwd,
           agentDir,
           resourceLoader,
           model: config.model,
           thinkingLevel: PI_THINKING_LEVEL,
-          tools: CHILD_TOOLS,
+          tools: childTools,
+          ...(config.childToolOverrides !== undefined &&
+            config.childToolOverrides.length > 0 && { customTools: [...config.childToolOverrides] }),
           modelRuntime: config.modelRuntime,
           sessionManager: SessionManager.inMemory(config.cwd),
           settingsManager: SettingsManager.inMemory({
@@ -166,20 +215,41 @@ export function createTaskTool(config: TaskToolContext): ToolDefinition {
           if (event.type !== 'turn_end') return;
           turns += 1;
           const message = event.message as AssistantMessage | undefined;
-          for (const block of message?.content ?? []) {
-            if (block.type === 'text' && block.text) {
-              resultText += (resultText ? '\n' : '') + block.text;
-            }
+          if (message?.stopReason !== undefined) {
+            lastStopReason = message.stopReason;
+          }
+          const turnText = (message?.content ?? [])
+            .filter((block): block is { type: 'text'; text: string } => block.type === 'text' && Boolean(block.text))
+            .map((block) => block.text)
+            .join('\n')
+            .trim();
+          if (turnText) {
+            lastTurnText = turnText;
           }
           if (message?.usage?.cost?.total != null) subCost += message.usage.cost.total;
+          if (turns >= maxChildTurns && message?.stopReason === 'toolUse') {
+            hitTurnCap = true;
+            abortChildSession();
+          }
         });
 
+        let finalAssistantText = '';
         try {
-          await subSession.prompt(params.prompt);
+          if (config.cancellationSignal?.aborted) {
+            abortChildSession();
+          } else {
+            await subSession.prompt(params.prompt);
+          }
+          finalAssistantText = subSession.getLastAssistantText()?.trim() ?? '';
         } catch {
-          failed = true;
+          if (!hitTurnCap) {
+            failed = true;
+          }
         }
-        if (subSession.state.errorMessage !== undefined) failed = true;
+        if (subSession.state.errorMessage !== undefined || lastStopReason === 'error') failed = true;
+        if (finalAssistantText) {
+          lastTurnText = finalAssistantText;
+        }
 
         const subStats = subSession.getSessionStats();
         if (subStats.cost > subCost) subCost = subStats.cost;
@@ -198,7 +268,7 @@ export function createTaskTool(config: TaskToolContext): ToolDefinition {
       }
 
       const durationMs = Date.now() - startedAt;
-      if (config.cancellationSignal?.aborted) {
+      if (config.cancellationSignal?.aborted || (lastStopReason === 'aborted' && !hitTurnCap)) {
         emitter?.sessionFailure('CANCELLED', durationMs);
         await emitter?.flush();
         return textResult(CHILD_CANCELLED_TEXT);
@@ -220,7 +290,11 @@ export function createTaskTool(config: TaskToolContext): ToolDefinition {
 
       emitter?.sessionComplete(durationMs, turns, operations);
       await emitter?.flush();
-      return textResult(resultText || '[Sub-agent produced no output]');
+      if (hitTurnCap) {
+        const capNote = `[Sub-agent reached ${turns}-turn cap and stopped cleanly.]`;
+        return textResult(lastTurnText ? `${lastTurnText}\n\n${capNote}` : capNote);
+      }
+      return textResult(lastTurnText || '[Sub-agent produced no output]');
     },
   });
 }

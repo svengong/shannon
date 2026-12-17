@@ -4,8 +4,9 @@
 // it under the terms of the GNU Affero General Public License version 3
 // as published by the Free Software Foundation.
 
+import type { AgentScope } from '../audit/agent-scope.js';
 import type { AuditSession } from '../audit/index.js';
-import { isLoggableAgentName, type LoggableAgentName, type SafeErrorDetails } from '../audit/safe-fields.js';
+import { isLoggableAgentName, type SafeErrorDetails } from '../audit/safe-fields.js';
 
 /**
  * Per-agent-run error audit sink. `createAuditLogger` always returns one of these
@@ -22,7 +23,7 @@ class RealAuditLogger implements AuditLogger {
 
   constructor(
     private readonly auditSession: AuditSession,
-    private readonly agentName: LoggableAgentName,
+    private readonly agentScope: AgentScope,
     private readonly attemptNumber: number,
   ) {}
 
@@ -36,7 +37,7 @@ class RealAuditLogger implements AuditLogger {
 
   logError(error: SafeErrorDetails, duration: number, turns: number): Promise<void> {
     return this.enqueue(() =>
-      this.auditSession.logAgentError(this.agentName, error.code, error.category, this.attemptNumber, duration, turns),
+      this.auditSession.logAgentError(this.agentScope, error.code, error.category, this.attemptNumber, duration, turns),
     );
   }
 
@@ -62,11 +63,21 @@ class NullAuditLogger implements AuditLogger {
  */
 export function createAuditLogger(
   auditSession: AuditSession | null,
-  agentName: string | null,
+  agentScope: AgentScope | string | null,
   attemptNumber: number,
 ): AuditLogger {
-  if (auditSession !== null && agentName !== null && isLoggableAgentName(agentName)) {
-    return new RealAuditLogger(auditSession, agentName, attemptNumber);
+  if (auditSession !== null && agentScope !== null) {
+    const normalized =
+      typeof agentScope === 'string'
+        ? isLoggableAgentName(agentScope)
+          ? { role: agentScope }
+          : undefined
+        : isLoggableAgentName(agentScope.role)
+          ? agentScope
+          : undefined;
+    if (normalized !== undefined) {
+      return new RealAuditLogger(auditSession, normalized, attemptNumber);
+    }
   }
   return new NullAuditLogger();
 }

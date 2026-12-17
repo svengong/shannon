@@ -159,12 +159,22 @@ const OPERATION_ACTIVITY_PROGRESS: Readonly<Record<string, ActivityProgressSpec>
   surfaceReportOutputs: { key: 'report:surface', label: 'Surface customer report', kind: 'operation' },
   checkExploitationQueue: { key: 'queue-check', label: 'Check exploitation queue', kind: 'operation' },
   loadResumeState: { key: 'resume-validation', label: 'Validate resume state', kind: 'operation' },
-  restoreGitCheckpoint: { key: 'resume-restore', label: 'Restore checkpoint', kind: 'operation' },
+  restoreWorkspaceCheckpoint: { key: 'resume-restore', label: 'Restore checkpoint', kind: 'operation' },
   registerResumeAttempt: { key: 'resume-registration', label: 'Register resume', kind: 'operation' },
   recordResumeAttempt: { key: 'resume-registration', label: 'Record resume', kind: 'operation' },
   logPhaseTransition: { key: 'audit-log', label: 'Update audit log', kind: 'operation' },
   logWorkflowComplete: { key: 'audit-log', label: 'Finalize audit log', kind: 'operation' },
   saveCheckpoint: { key: 'checkpoint', label: 'Save checkpoint', kind: 'operation' },
+  runExploitLaneInstances: {
+    key: 'exploit-lanes',
+    label: 'Running sharded exploit lanes',
+    kind: 'operation',
+  },
+  cleanupLaneWorkspace: {
+    key: 'lane-cleanup',
+    label: 'Cleaning up lane workspace',
+    kind: 'operation',
+  },
   seedEmptyProducerQueue: {
     key: 'miscellaneous-pipeline',
     label: 'Preparing miscellaneous findings',

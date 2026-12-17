@@ -1,0 +1,51 @@
+# Shannon config for Checkmarx/capital local benchmark target.
+# Backend FastAPI on :8000, React frontend on :4100, PostgreSQL + Redis.
+
+description: "Checkmarx Capital intentionally vulnerable FastAPI + PostgreSQL + Redis + React REST API benchmark running locally on http://host.docker.internal:4100 (frontend) and http://host.docker.internal:8000 (backend API)."
+
+agentic_sast:
+  enabled: "true"
+
+exploit: "true"
+
+report:
+  sarif: "true"
+  min_severity: low
+  min_confidence: low
+
+rules:
+  avoid:
+    - description: "Frontend third-party dependencies"
+      type: code_path
+      value: "**/node_modules/**"
+    - description: "Python bytecode caches"
+      type: code_path
+      value: "**/__pycache__/**"
+  focus:
+    - description: "FastAPI HTTP route handlers including legacy v1 auth, admin, debug, membership, users, and articles"
+      type: code_path
+      value: "app/api/routes/*.py"
+    - description: "FastAPI authentication and authorization dependencies"
+      type: code_path
+      value: "app/api/dependencies/*.py"
+    - description: "Authentication, JWT, security, and business services"
+      type: code_path
+      value: "app/services/*.py"
+    - description: "Database repositories and SQL query definitions"
+      type: code_path
+      value: "app/db/repositories/*.py"
+
+authentication:
+  login_type: form
+  login_url: "http://host.docker.internal:4100/login"
+  credentials:
+    username: "bob_dev@checkmarx.com"
+    password: "IamDev"
+  login_flow:
+    - "Go to http://host.docker.internal:4100/login"
+    - "Type $username into the Email field"
+    - "Type $password into the Password field"
+    - "Click the Sign in button"
+  success_condition:
+    type: text_contains
+    value: "Bob_the_dev"

@@ -6,6 +6,8 @@
 
 /** Temporal boundary for the standalone reconciliation stages. */
 
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { ApplicationFailure, CancelledFailure, Context, heartbeat } from '@temporalio/activity';
 import { type ModelHost, modelHost } from '../ai/model-host.js';
 import { createPiStructuredGenerationPort } from '../ai/pi/structured-generation.js';
@@ -50,9 +52,18 @@ import type {
   MaterializeResult,
   PrepareResult,
 } from '../ai/reconciliation/stage-contracts.js';
+import { INTERNAL_DIR, resolveSessionJsonPath } from '../paths.js';
+import { LockOrderViolationError } from '../services/git-manager.js';
+import { withActiveWorkspaceAuthority } from '../services/workspace-authority.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
 import { renderSafeMessage } from '../types/run-state.js';
+import {
+  WorkspaceLockHelperUnavailableError,
+  WorkspaceLockLostError,
+  WorkspaceSupersededError,
+  workspaceLockPath,
+} from '../utils/workspace-lock.js';
 import { createActivityLogger } from './activity-logger.js';
 import {
   ACCEPTED_TASK_FORMATION_FALLBACK_REASONS,
@@ -136,6 +147,8 @@ export interface ReconciliationActivityRuntime {
   readonly startToCloseTimeoutMs?: number;
   /** Bounded per-attempt correlation identifier (run id + activity id). */
   readonly executionKey?: string;
+  /** Workflow execution ID used to enforce workspace ownership on shared Git commits. */
+  readonly workflowId?: string;
   heartbeat(details: ReconciliationHeartbeatDetails): void;
 }
 
@@ -200,8 +213,29 @@ function defaultRuntime(): ReconciliationActivityRuntime {
     logger: createActivityLogger(),
     startToCloseTimeoutMs: context.info.startToCloseTimeoutMs,
     executionKey: `${context.info.workflowExecution.runId}:${context.info.activityId}`,
+    workflowId: context.info.workflowExecution.workflowId,
     heartbeat,
   };
+}
+
+async function runUnderActiveWorkspaceGitLock<T>(
+  workspacesDir: string,
+  sessionId: string,
+  workflowId: string | undefined,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const sessionPath = resolveSessionJsonPath(path.join(workspacesDir, sessionId));
+  const lockFile = workspaceLockPath(path.join(workspacesDir, sessionId, INTERNAL_DIR));
+  return await withActiveWorkspaceAuthority(
+    {
+      lockFile,
+      sessionPath,
+      workflowId,
+      gitLock: true,
+      allowMissingSession: true,
+    },
+    operation,
+  );
 }
 
 function isStableFailureType(value: string): value is ReconciliationStableFailureType {
@@ -320,6 +354,15 @@ function normalizeFailure(
     }
     const type = error.failureKind === 'confinement' ? 'ArtifactIntegrityError' : 'ConfigurationError';
     throw applicationFailure(type, error.retryable, stage, vulnerabilityClass);
+  }
+  if (error instanceof WorkspaceSupersededError) {
+    throw applicationFailure('PublicationConflict', false, stage, vulnerabilityClass);
+  }
+  if (error instanceof WorkspaceLockHelperUnavailableError || error instanceof LockOrderViolationError) {
+    throw applicationFailure('ConfigurationError', false, stage, vulnerabilityClass);
+  }
+  if (error instanceof WorkspaceLockLostError) {
+    throw applicationFailure('ReconciliationIoError', true, stage, vulnerabilityClass);
   }
   if (error instanceof ApplicationFailure) {
     const errorType = error.type;
@@ -484,11 +527,13 @@ export function createReconciliationActivityRegistry(
   async function seedEmptyProducerQueue(input: SeedEmptyProducerQueueActivityInput) {
     const runtime = runtimeFor();
     const result = await runSeedStage(runtime, () =>
-      stages.seedEmptyProducerQueue({
-        deliverablesDir: bindings.deliverablesDir,
-        sessionId: input.sessionId,
-        logger: runtime.logger,
-      }),
+      runUnderActiveWorkspaceGitLock(bindings.workspacesDir, input.sessionId, runtime.workflowId, () =>
+        stages.seedEmptyProducerQueue({
+          deliverablesDir: bindings.deliverablesDir,
+          sessionId: input.sessionId,
+          logger: runtime.logger,
+        }),
+      ),
     );
     return {
       alreadySeeded: result.alreadySeeded,
@@ -506,21 +551,51 @@ export function createReconciliationActivityRegistry(
       runtime,
       now,
       () =>
-        stages.prepareClassReconciliation({
-          deliverablesDir: bindings.deliverablesDir,
-          sessionId: input.sessionId,
-          vulnerabilityClass: input.vulnerabilityClass,
-          // The contract fixes which fields the eventual published queue may carry for this
-          // class. Passing it through unmodified is what keeps internal producer and
-          // reconciliation identifiers out of the exploitation queue a downstream exploit
-          // agent reads; widening it here would leak those identifiers into model-facing input.
-          contract: publicationContractForClass(input.vulnerabilityClass, input.includeSastProvenance),
-          workspacesDir: bindings.workspacesDir,
-        }),
+        runUnderActiveWorkspaceGitLock(bindings.workspacesDir, input.sessionId, runtime.workflowId, () =>
+          stages.prepareClassReconciliation({
+            deliverablesDir: bindings.deliverablesDir,
+            sessionId: input.sessionId,
+            vulnerabilityClass: input.vulnerabilityClass,
+            // The contract fixes which fields the eventual published queue may carry for this
+            // class. Passing it through unmodified is what keeps internal producer and
+            // reconciliation identifiers out of the exploitation queue a downstream exploit
+            // agent reads; widening it here would leak those identifiers into model-facing input.
+            contract: publicationContractForClass(input.vulnerabilityClass, input.includeSastProvenance),
+            workspacesDir: bindings.workspacesDir,
+          }),
+        ),
       activityModelHost,
     );
     if (result.outcome === 'already_published') {
-      return { outcome: result.outcome, manifestSha256: result.manifestSha256 };
+      let priorSpendRecorded = false;
+      try {
+        const sessionPath = resolveSessionJsonPath(path.join(bindings.workspacesDir, input.sessionId));
+        const raw = await readFile(sessionPath, 'utf8');
+        const parsed = JSON.parse(raw) as {
+          metrics?: { operational?: Record<string, Record<string, { usage_complete?: boolean }>> };
+        };
+        const operational = parsed?.metrics?.operational ?? {};
+        const enrichKey = `reconciliation:${input.vulnerabilityClass}:enrich`;
+        const formKey = `reconciliation:${input.vulnerabilityClass}:form`;
+        for (const runMetrics of Object.values(operational)) {
+          const enrich = runMetrics?.[enrichKey];
+          const form = runMetrics?.[formKey];
+          if (
+            (enrich !== undefined && enrich.usage_complete !== false) ||
+            (form !== undefined && form.usage_complete !== false)
+          ) {
+            priorSpendRecorded = true;
+            break;
+          }
+        }
+      } catch {
+        priorSpendRecorded = false;
+      }
+      return {
+        outcome: result.outcome,
+        manifestSha256: result.manifestSha256,
+        priorSpendRecorded,
+      };
     }
     return { outcome: result.outcome, ref: result.ref };
   }
@@ -605,16 +680,18 @@ export function createReconciliationActivityRegistry(
       runtime,
       now,
       () =>
-        stages.publishClassReconciliationOss({
-          deliverablesDir: bindings.deliverablesDir,
-          sessionId: input.sessionId,
-          workspacesDir: bindings.workspacesDir,
-          vulnerabilityClass: input.vulnerabilityClass,
-          producerRef: input.producerRef,
-          supplementalRef: input.supplementalRef,
-          fixedTasksRef: input.fixedTasksRef,
-          logger: runtime.logger,
-        }),
+        runUnderActiveWorkspaceGitLock(bindings.workspacesDir, input.sessionId, runtime.workflowId, () =>
+          stages.publishClassReconciliationOss({
+            deliverablesDir: bindings.deliverablesDir,
+            sessionId: input.sessionId,
+            workspacesDir: bindings.workspacesDir,
+            vulnerabilityClass: input.vulnerabilityClass,
+            producerRef: input.producerRef,
+            supplementalRef: input.supplementalRef,
+            fixedTasksRef: input.fixedTasksRef,
+            logger: runtime.logger,
+          }),
+        ),
       activityModelHost,
     );
     return {

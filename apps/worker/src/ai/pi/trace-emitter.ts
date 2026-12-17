@@ -52,7 +52,8 @@ export class TraceEmitter {
   delegationStart(child: string): Promise<void> {
     const actor = this.actor;
     if (actor.kind !== 'agent') return Promise.resolve();
-    return this.enqueue(() => WorkflowLogger.logDelegationStart(this.logPath, actor.agent, child));
+    const parentScope = actor.instance === undefined ? actor.agent : { role: actor.agent, instance: actor.instance };
+    return this.enqueue(() => WorkflowLogger.logDelegationStart(this.logPath, parentScope, child));
   }
 
   sessionComplete(durationMs: number, turns: number, operations: number): void {

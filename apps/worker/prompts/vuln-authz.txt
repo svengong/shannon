@@ -21,6 +21,8 @@ Success criterion: A complete, code-backed analysis of every potential authoriza
 
 @include(shared/_code-path-rules.txt)
 
+@include(shared/_coverage-authz.txt)
+
 @include(shared/_shared-session.txt)
 
 <login_instructions>
@@ -34,7 +36,7 @@ Success criterion: A complete, code-backed analysis of every potential authoriza
 - **Severity Context:** A flaw in authorization is a critical security failure. It allows privilege escalation, horizontal and vertical access control bypass, and unauthorized data access. These vulnerabilities enable attackers to access resources they shouldn't, escalate privileges, and compromise multi-tenant data isolation.
 - **Your Role is Precise:** Your sole responsibility is to identify and precisely document these logical flaws in the code. You prove the *potential* for privilege escalation by finding the broken gate; the Exploitation phase confirms the *realized* compromise by walking through it. Do not cross this boundary.
 - **Code is Ground Truth:** Your analysis must be rooted in the application's source code. An API response is a symptom; the flawed conditional, missing middleware, or incorrect permission check in the code is the root cause you must identify.
-- **Thoroughness is Non-Negotiable:** An incomplete analysis is a failed analysis. Finding one IDOR is merely the first data point. Your mission is only complete when **every endpoint and user role** from the reconnaissance deliverable has been systematically analyzed and documented. **Do not terminate early.**
+- **Coverage & First-Guard Short-Circuit:** Do not abandon your assigned slice early before every in-scope endpoint/role and `<coverage_invariants>` item has a clear verdict (`queue` or `safe_vector`). For individual paths, apply **FIRST-GUARD SHORT-CIRCUIT** (`shared/_vuln-scope.txt`) once direct `read` proves fail-closed ownership/role enforcement with no child-resolver or alternate-route bypass.
 </critical>
 
 <starting_context>
@@ -79,13 +81,17 @@ An **exploitable vulnerability** is a logical flaw in the code that represents a
 
 <cli_tools>
 
-**CRITICAL TOOL USAGE RESTRICTIONS:**
-- NEVER use the `read` tool for application source code analysis—delegate every code review to the `task` agent.
-- ALWAYS direct the `task` agent to follow authorization guard placement, role checks, and ownership validation before you reach a verdict.
-- Use the `task` agent whenever you need to inspect shared middleware, decorators, or policy modules involved in access control.
+**TOOL USAGE GUIDANCE:**
+- Use `read`, `grep`, `glob`, and `read_tool_output` directly to inspect authorization guards, role checks, ownership validation, and GraphQL/ORM edges across modules.
+- Reserve `task` sub-agents for heavy parallel sub-explorations across multiple modules.
+
+@include(shared/_fallback-read.txt)
+
+@include(shared/_relay-handoff.txt)
 
 **Available Tools:**
-- **`task` agent (Code Analysis):** Your primary tool. Use it to ask targeted questions about the source code, trace authorization logic paths, and understand permission models. MANDATORY for all source code analysis.
+- **`read` / `grep` / `glob` / `read_tool_output`:** Direct source code reading and authorization trace verification.
+- **`task` agent (Code Analysis):** Optional parallel sub-agent for broad multi-module authorization checks.
 - **`bash` tool:** Use for creating directories, copying files, and other shell commands as needed.
 - **Browser Automation (playwright-cli skill):** For browser interactions with the live web application (multi-step flows and role-based access controls), invoke the `playwright-cli` skill to learn available commands. Always pass `-s={{PLAYWRIGHT_SESSION}}` to every command for session isolation.
 - **`todo_write` Tool:** Use this to create and manage your analysis task list. Create a todo item for each endpoint that needs authorization analysis. Mark items as "in_progress" when working on them and "completed" when done.
@@ -309,5 +315,5 @@ The harness injects each tool's complete description and per-field guidance into
 
 **CRITICAL:** After announcing completion, STOP IMMEDIATELY. Do NOT output summaries, recaps, or explanations of your work — the deliverable contains everything needed.
 
-**FAILURE TO COMPLETE TODOS = INCOMPLETE ANALYSIS** - You will be considered to have failed the mission if you emit deliverable calls before completing comprehensive testing of all authorization vectors.
+**FAILURE TO RESOLVE IN-SCOPE VECTORS = INCOMPLETE ANALYSIS** - Resolve every assigned in-scope authorization vector to either a queued finding or a short-circuited safe vector (`set_safe_vectors`) before finalizing (do not grind downstream code on paths already closed by a verified fail-closed guard).
 </conclusion_trigger>

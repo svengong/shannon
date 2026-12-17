@@ -14,7 +14,9 @@
 import { PentestError } from '../services/error-handling.js';
 import { ErrorCode } from '../types/errors.js';
 import type { AgentEndResult } from '../types/index.js';
+import { exploitAgentNameFor, type LaneInstance } from '../types/lane-instance.js';
 import type { AgentMetrics } from '../types/metrics.js';
+import type { ReconciliationClass } from '../types/reconciliation.js';
 import {
   type DurableScanState,
   type MiscellaneousOutcome,
@@ -24,24 +26,27 @@ import {
   RunStateError,
   type StoredPdfProvenance,
 } from '../types/run-state.js';
-import { SessionMutex } from '../utils/concurrency.js';
 import { fileExists } from '../utils/file-io.js';
+import { withWorkspaceLock, workspaceLockPath } from '../utils/workspace-lock.js';
+import { type AgentScope, instanceScope, toAgentScope } from './agent-scope.js';
 import {
   MetricsTracker,
   type TerminalWorkflowMetricsInput,
   type TerminalWorkflowMetricTotals,
+  type WorkspaceProvenance,
 } from './metrics-tracker.js';
+
+export type { WorkspaceProvenance };
+
 import type { LoggableAgentName, WorkflowPhase } from './safe-fields.js';
 import {
+  generateInternalPath,
   generateSessionJsonPath,
   generateWorkflowLogPath,
   initializeAuditStructure,
   type SessionMetadata,
 } from './utils.js';
 import { type AgentLogDetails, WorkflowLogger, type WorkflowSummary } from './workflow-logger.js';
-
-// Global mutex instance
-const sessionMutex = new SessionMutex();
 
 /**
  * AuditSession - Main audit system facade
@@ -54,13 +59,16 @@ const sessionMutex = new SessionMutex();
 export class AuditSession {
   readonly sessionMetadata: SessionMetadata;
   private sessionId: string;
+  private readonly workspaceLockDir: string;
   private metricsTracker: MetricsTracker;
   private workflowLogger: WorkflowLogger;
   private initialized: boolean = false;
+  private workflowId: string | undefined;
 
   constructor(sessionMetadata: SessionMetadata) {
     this.sessionMetadata = sessionMetadata;
     this.sessionId = sessionMetadata.id;
+    this.workspaceLockDir = workspaceLockPath(generateInternalPath(sessionMetadata));
 
     // Validate required fields
     if (!this.sessionId) {
@@ -94,7 +102,14 @@ export class AuditSession {
    * @param workflowId - Optional workflow ID for tracking original or resume workflows
    */
   async initialize(workflowId?: string): Promise<void> {
+    if (workflowId !== undefined) {
+      this.workflowId = workflowId;
+    }
     if (this.initialized) {
+      if (workflowId !== undefined) {
+        await this.metricsTracker.initialize(workflowId);
+        this.workflowLogger.setWorkflowId(workflowId);
+      }
       return; // Already initialized
     }
 
@@ -122,11 +137,15 @@ export class AuditSession {
 
   /**
    * Start agent execution
+   *
+   * The scope names both the role (which durable row and prompt this is) and, for a lane instance,
+   * which execution it is. Metrics stay keyed by role — the instance's own row is created when its
+   * attempt is recorded — while the log line and its file carry the instance.
    */
-  async startAgent(agentName: LoggableAgentName, attemptNumber: number = 1): Promise<void> {
+  async startAgent(scope: AgentScope | LoggableAgentName, attemptNumber: number = 1): Promise<void> {
     await this.ensureInitialized();
-    this.metricsTracker.startAgent(agentName, attemptNumber);
-    await this.workflowLogger.logAgent(agentName, 'start', { attemptNumber });
+    this.metricsTracker.startAgent(toAgentScope(scope).role, attemptNumber);
+    await this.workflowLogger.logAgent(scope, 'start', { attemptNumber });
   }
 
   /** Absolute path to this scan's human-readable log, for path-based trace writers. */
@@ -136,56 +155,152 @@ export class AuditSession {
 
   /** Record an agent attempt's closed-vocabulary error to the workflow log. */
   async logAgentError(
-    agentName: LoggableAgentName,
+    scope: AgentScope | LoggableAgentName,
     code: ErrorCode,
     category: string,
     attempt: number,
     durationMs: number,
     turns: number,
   ): Promise<void> {
-    await this.workflowLogger.logAgentError(agentName, code, category, attempt, durationMs, turns);
+    await this.workflowLogger.logAgentError(scope, code, category, attempt, durationMs, turns);
   }
 
   /**
    * Release an agent's open per-agent log lease without recording an end. A backstop for an
    * abnormal abort where {@link endAgent} never ran; idempotent, so a normal end makes it a no-op.
    */
-  async releaseAgentLog(agentName: LoggableAgentName): Promise<void> {
-    await this.workflowLogger.releaseAgentLog(agentName);
+  async releaseAgentLog(scope: AgentScope | LoggableAgentName): Promise<void> {
+    await this.workflowLogger.releaseAgentLog(scope);
   }
 
   /**
    * End agent execution (mutex-protected)
    */
   async endAgent(agentName: LoggableAgentName, result: AgentEndResult): Promise<void> {
-    await this.finishAgentLogs(agentName, result);
+    const withWf =
+      result.workflowId === undefined && this.workflowId !== undefined
+        ? { ...result, workflowId: this.workflowId }
+        : result;
+    await this.finishAgentLogs(agentName, withWf);
 
-    // 3. Acquire mutex before touching session.json
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
-      // 4. Reload-then-write inside mutex to prevent lost updates during parallel phases
+    // 3. Acquire cross-worker workspace lock before touching session.json
+    await this.withWorkspaceLock(async () => {
+      // 4. Reload-then-write inside lock to prevent lost updates during parallel phases or resumes
       await this.metricsTracker.reload();
-      await this.metricsTracker.endAgent(agentName, result);
-    } finally {
-      unlock();
-    }
+      await this.metricsTracker.endAgent(agentName, withWf);
+    });
+  }
+
+  /**
+   * Record one lane-instance shard attempt as NONTERMINAL, whether it succeeded or failed.
+   *
+   * Failures come through here too, and that is deliberate. A failed shard attempt is billable spend
+   * belonging to the instance that spent it, so it must land in that instance's record; sending it
+   * to the class row instead lost it the moment the class row was rebuilt from the instance rows.
+   * Recording it here also means the class row's status ends up 'failed' by derivation, which is the
+   * truth the resume path needs when the activity is retried.
+   *
+   * Success is still not terminal: each shard of a sharded exploit lane runs independently while
+   * siblings may still fail, and the whole class only completes when the lane activity's merge + git
+   * commit succeeds. A per-shard terminal success here would let a partial run — one shard succeeded,
+   * a sibling failed — write `miscellaneous-exploit: success` + durable `completed` into session.json
+   * that a later resume would trust as a settled class.
+   */
+  async recordLaneAttempt(instance: LaneInstance, result: AgentEndResult): Promise<void> {
+    const withWf =
+      result.workflowId === undefined && this.workflowId !== undefined
+        ? { ...result, workflowId: this.workflowId }
+        : result;
+    await this.finishAgentLogs(instanceScope(exploitAgentNameFor(instance), instance), withWf);
+
+    await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      await this.metricsTracker.recordLaneAttempt(instance, withWf);
+    });
+  }
+
+  /** Close out a lane shard's workflow/agent log without acquiring the workspace lock. */
+  async finishLaneShardLog(instance: LaneInstance, result: AgentEndResult): Promise<void> {
+    const withWf =
+      result.workflowId === undefined && this.workflowId !== undefined
+        ? { ...result, workflowId: this.workflowId }
+        : result;
+    await this.finishAgentLogs(instanceScope(exploitAgentNameFor(instance), instance), withWf);
+  }
+
+  /** Batch-record settled lane shard attempts in a single workspace lock + session.json write. */
+  async recordLaneAttempts(
+    entries: ReadonlyArray<{ readonly instance: LaneInstance; readonly result: AgentEndResult }>,
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const normalized = entries.map(({ instance, result }) => ({
+      instance,
+      result:
+        result.workflowId === undefined && this.workflowId !== undefined
+          ? { ...result, workflowId: this.workflowId }
+          : result,
+    }));
+    await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      await this.metricsTracker.recordLaneAttempts(normalized);
+    });
+  }
+
+  /**
+   * Promote lane shard attempts already recorded by `recordLaneAttempt` (or supplied inline as
+   * `attempts`) to the class terminal success in one workspace lock + save.
+   */
+  async completeLaneShards(
+    vulnClass: ReconciliationClass,
+    instances: readonly LaneInstance[],
+    checkpoint?: string,
+    attempts?: ReadonlyArray<{ readonly instance: LaneInstance; readonly result: AgentEndResult }>,
+  ): Promise<void> {
+    const normalized = attempts?.map(({ instance, result }) => ({
+      instance,
+      result:
+        result.workflowId === undefined && this.workflowId !== undefined
+          ? { ...result, workflowId: this.workflowId }
+          : result,
+    }));
+    await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      await this.metricsTracker.completeLaneShards(vulnClass, instances, checkpoint, normalized);
+    });
+  }
+
+  /** Record billable spend for an attempt that adopted an already-saved peer checkpoint. */
+  async recordSupersededAttempt(agentName: LoggableAgentName, result: AgentEndResult): Promise<void> {
+    const withWf =
+      result.workflowId === undefined && this.workflowId !== undefined
+        ? { ...result, workflowId: this.workflowId, superseded: true }
+        : { ...result, superseded: true };
+    await this.finishAgentLogs(agentName, withWf);
+    await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      await this.metricsTracker.recordSupersededAttempt(agentName, withWf);
+    });
   }
 
   /** Record a successful report-model attempt as a nonterminal durable draft. */
-  async endReportDraft(result: AgentEndResult): Promise<ReportProgress> {
-    await this.finishAgentLogs('report', result);
+  async endReportDraft(
+    result: AgentEndResult,
+    options?: { readonly reconciledByWorkflowId?: string },
+  ): Promise<ReportProgress> {
+    const withWf =
+      result.workflowId === undefined && this.workflowId !== undefined
+        ? { ...result, workflowId: this.workflowId }
+        : result;
+    await this.finishAgentLogs('report', withWf);
 
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
-      return await this.metricsTracker.recordReportDraft(result);
-    } finally {
-      unlock();
-    }
+      return await this.metricsTracker.recordReportDraft(withWf, options);
+    });
   }
 
   /** Write the agent's end line and close this instance's logger before touching session.json. */
-  private async finishAgentLogs(agentName: LoggableAgentName, result: AgentEndResult): Promise<void> {
+  private async finishAgentLogs(scope: AgentScope | LoggableAgentName, result: AgentEndResult): Promise<void> {
     const agentLogDetails: AgentLogDetails = {
       attemptNumber: result.attemptNumber,
       duration_ms: result.duration_ms,
@@ -193,7 +308,7 @@ export class AuditSession {
       success: result.success,
       ...(result.errorCode !== undefined && { errorCode: result.errorCode }),
     };
-    await this.workflowLogger.logAgent(agentName, 'end', agentLogDetails);
+    await this.workflowLogger.logAgent(scope, 'end', agentLogDetails);
     await this.workflowLogger.close();
   }
 
@@ -217,37 +332,64 @@ export class AuditSession {
     await this.workflowLogger.initialize(workflowId);
     await this.workflowLogger.close();
 
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.initializeDurableScanState(exploit, context);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Return a validated snapshot of durable execution state. */
   async getDurableScanState(): Promise<DurableScanState> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return this.metricsTracker.getDurableScanState();
-    } finally {
-      unlock();
-    }
+    });
   }
 
-  /** Persist a `miscellaneous` branch outcome under the session lock. */
+  /** Persist the current phase in `session.json` for external monitors (respecting workflow ownership). */
+  async updateCurrentPhase(phase: WorkflowPhase | null): Promise<void> {
+    await this.ensureInitialized();
+    await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      await this.metricsTracker.updateCurrentPhase(phase, this.workflowId);
+    });
+  }
+
+  /** Persist a skipped exploit agent durably so resumes do not re-enter empty classes. */
+  async recordSkippedAgent(agentName: import('../types/agents.js').AgentName): Promise<DurableScanState> {
+    await this.ensureInitialized();
+    return await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      return await this.metricsTracker.recordSkippedAgentOutcome(agentName, this.workflowId);
+    });
+  }
+
+  /** Persist the restored checkpoint hash onto this resume workflow's record in `session.json`. */
+  async setResumeCheckpoint(workflowId: string, checkpointHash: string): Promise<void> {
+    await this.ensureInitialized();
+    await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      await this.metricsTracker.setResumeCheckpoint(workflowId, checkpointHash);
+    });
+  }
+
+  /** Return whether at least one prior run already recorded complete operational spend for `vulnClass`. */
+  async hasCompleteOperationalSpendForClass(vulnClass: ReconciliationClass): Promise<boolean> {
+    await this.ensureInitialized();
+    return await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      return this.metricsTracker.hasCompleteOperationalSpendForClass(vulnClass);
+    });
+  }
+
+  /** Persist a `miscellaneous` branch outcome under the workspace lock. */
   async updateMiscellaneousOutcome(outcome: MiscellaneousOutcome): Promise<DurableScanState> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.updateMiscellaneousOutcome(outcome);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Persist the ordered renumber-failure set and durable partial reasons before assembly. */
@@ -256,13 +398,10 @@ export class AuditSession {
     partialReasons: readonly PartialReason[],
   ): Promise<ReportProgress> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.initializeReportProgress(failedClasses, partialReasons);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Persist the post-compaction canonical report checkpoint without terminal success. */
@@ -271,13 +410,10 @@ export class AuditSession {
     appendReasons: readonly PartialReason[] = [],
   ): Promise<ReportProgress> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.recordCanonicalReportCheckpoint(checkpoint, appendReasons);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Atomically mark report finalized and successful after external proof validation. */
@@ -291,49 +427,70 @@ export class AuditSession {
     },
   ): Promise<ReportProgress> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.finalizeReportProgress(finalCheckpoint, manifestSha256, terminal);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Return an invalid model draft to pending without erasing its billable attempt. */
   async rollbackReportDraft(): Promise<ReportProgress> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.rollbackReportDraft();
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Discard report progress for a resume retry. */
   async reopenReport(): Promise<void> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       await this.metricsTracker.reopenReport();
-    } finally {
-      unlock();
-    }
+    });
+  }
+
+  /**
+   * Run `operation` while holding the cross-worker workspace lock protecting `session.json`,
+   * ownership takeovers, shared artifact commits, and shared cleanups. Reentrant within the same
+   * async call chain.
+   */
+  async withWorkspaceLock<T>(operation: () => Promise<T>): Promise<T> {
+    return withWorkspaceLock(this.workspaceLockDir, operation);
+  }
+
+  /**
+   * Reload `session.json` under the workspace lock and verify whether `workflowId` (defaulting
+   * to this session's workflow) is still the workspace's active owner (not superseded by a newer
+   * resume).
+   */
+  async isActiveWorkflow(workflowId?: string): Promise<boolean> {
+    const effectiveWorkflowId = workflowId ?? this.workflowId;
+    if (effectiveWorkflowId === undefined) return true;
+    await this.ensureInitialized();
+    return await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      return this.metricsTracker.isActiveWorkflow(effectiveWorkflowId);
+    });
+  }
+
+  /** Read workspace identity, execution workflow history, and upstream Git checkpoints under lock. */
+  async getWorkspaceProvenance(): Promise<WorkspaceProvenance> {
+    await this.ensureInitialized();
+    return await this.withWorkspaceLock(async () => {
+      await this.metricsTracker.reload();
+      return this.metricsTracker.getWorkspaceProvenance();
+    });
   }
 
   /** Read persisted report metrics for model-skip resume. */
   async getReportMetrics(): Promise<AgentMetrics> {
     await this.ensureInitialized();
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return this.metricsTracker.getReportMetrics();
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /**
@@ -342,13 +499,10 @@ export class AuditSession {
   async updateSessionStatus(status: 'in-progress' | 'completed' | 'failed' | 'cancelled' | 'partial'): Promise<void> {
     await this.ensureInitialized();
 
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       await this.metricsTracker.updateSessionStatus(status);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Persist the terminal workflow projection under its retry-stable workflow id. */
@@ -358,13 +512,10 @@ export class AuditSession {
   ): Promise<TerminalWorkflowMetricTotals> {
     await this.ensureInitialized();
 
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    return await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       return await this.metricsTracker.recordTerminalWorkflowMetrics(workflowId, input);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /**
@@ -422,13 +573,10 @@ export class AuditSession {
   async addResumeAttempt(workflowId: string, terminatedWorkflows: string[], checkpointHash?: string): Promise<void> {
     await this.ensureInitialized();
 
-    const unlock = await sessionMutex.lock(this.sessionId);
-    try {
+    await this.withWorkspaceLock(async () => {
       await this.metricsTracker.reload();
       await this.metricsTracker.addResumeAttempt(workflowId, terminatedWorkflows, checkpointHash);
-    } finally {
-      unlock();
-    }
+    });
   }
 
   /** Write and flush the new execution boundary before publishing its durable resume record. */

@@ -87,6 +87,18 @@ const COMMAND_HELP: Readonly<Record<string, CommandHelp>> = {
     options: [['--json', 'Output the scan list as JSON']],
     examples: ['scans', 'scans --json'],
   },
+  studio: {
+    usage: ['studio [--port <port>] [--host <host>] [--workspaces <dir>] [--overrides <dir>]'],
+    description:
+      'Start the local Shannon Studio web control panel (Git worktree branches, risk-queue subset runs, concurrency sliders, and global LLM prompt workbench).',
+    options: [
+      ['--port <port>', 'Listen port (default: 4090)'],
+      ['--host <host>', 'Bind host (default: 127.0.0.1)'],
+      ['--workspaces <dir>', 'Workspaces directory (default: ./workspaces or ~/.shannon/workspaces)'],
+      ['--overrides <dir>', 'Global prompt overrides directory (default: .shannon-studio/prompt-overrides)'],
+    ],
+    examples: ['studio', 'studio --port 4090'],
+  },
   build: {
     usage: ['build [--no-cache]'],
     description: 'Build the worker Docker image (local mode only).',

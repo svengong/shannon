@@ -8,6 +8,7 @@ import path from 'node:path';
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import type { CapellaTool } from '../../../pi/capella-agent-types.js';
+import { createSymbolNavigationTools } from '../../../../services/codemap/symbol-tools.js';
 import {
   type ConfinedEntry,
   type ConfinedFile,
@@ -30,13 +31,22 @@ const MAX_GREP_LINE_BYTES = 8 * 1024;
 const MAX_GREP_OUTPUT_BYTES = 64 * 1024;
 const MAX_GREP_SCANNED_BYTES = 2 * 1024 * 1024;
 
-export const CAPELLA_REPOSITORY_TOOL_NAMES = ['read', 'find', 'grep'] as const;
+export const CAPELLA_REPOSITORY_TOOL_NAMES = [
+  'read',
+  'find',
+  'grep',
+  'get_file_outline',
+  'find_symbol',
+  'find_references',
+] as const;
 
 // Tool identity is tracked by reference so the executor can verify a read/find/grep
 // definition came from this confined factory rather than trusting its name.
 const repositoryTools = new WeakSet<object>();
 
-export interface CapellaRepositoryToolOptions extends RepositoryConfinementOptions {}
+export interface CapellaRepositoryToolOptions extends RepositoryConfinementOptions {
+  readonly codemapDir?: string | undefined;
+}
 
 interface ReadDetails {
   readonly path: string;
@@ -85,8 +95,8 @@ function sliceReadOutput(file: ConfinedFile, offset: number, limit: number): { t
 
   const normalized = file.bytes.toString('utf8').replace(/\r\n?/gu, '\n');
   const lines = normalized.split('\n');
-  const start = offset - 1;
-  const selected = lines.slice(start, start + limit);
+  const start = Math.max(0, offset - 1);
+  const selected = lines.slice(start, start + limit).map((line, index) => `${start + index + 1}| ${line}`);
   const bounded = boundedText(selected.join('\n'), MAX_READ_OUTPUT_BYTES);
   const lineTruncated = start + selected.length < lines.length;
   return { text: bounded.text, truncated: file.truncated || lineTruncated || bounded.truncated };
@@ -368,10 +378,32 @@ function createGrepTool(confinement: RepositoryConfinement): ToolDefinition {
   );
 }
 
-/** Create the exact three Capella-owned repository tools for one immutable policy. */
+/** Create the Capella-owned confined repository + symbol navigation tools for one immutable policy. */
 export async function createCapellaRepositoryTools(
   options: CapellaRepositoryToolOptions,
 ): Promise<readonly CapellaTool[]> {
   const confinement = await RepositoryConfinement.create(options);
-  return Object.freeze([createReadTool(confinement), createFindTool(confinement), createGrepTool(confinement)]);
+  const symbolTools = createSymbolNavigationTools({
+    repoPath: options.repositoryRoot,
+    codemapDir: options.codemapDir,
+    checkPathAllowed: async (requestedPath) => {
+      const budget = confinement.createBudget();
+      const resolved = await confinement.resolveExisting(requestedPath, false, budget);
+      return confinement.relativePath(resolved);
+    },
+    readConfinedFile: async (normalizedRelPath) => {
+      const budget = confinement.createBudget();
+      const resolved = await confinement.resolveExisting(normalizedRelPath, false, budget);
+      const confined = await confinement.readResolvedFile(resolved, budget);
+      confinement.checkBudget(budget);
+      return confined.bytes.toString('utf8');
+    },
+  }).map((tool) => markRepositoryTool(tool));
+
+  return Object.freeze([
+    createReadTool(confinement),
+    createFindTool(confinement),
+    createGrepTool(confinement),
+    ...symbolTools,
+  ]);
 }

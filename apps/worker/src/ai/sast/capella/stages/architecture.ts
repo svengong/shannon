@@ -7,6 +7,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Type } from 'typebox';
+import { loadCodemapPromptContext } from '../../../../services/codemap/index.js';
 import { loadArtifactRef, sha256Bytes, stableJson } from '../artifacts.js';
 import { CapellaRetryableError } from '../errors.js';
 import {
@@ -16,7 +17,7 @@ import {
   PLAN_TOOLS,
   THREAT_MODEL_TOOLS,
 } from '../prompt-context.js';
-import { createCapellaPromptLoader } from '../prompt-loader.js';
+import { createCapellaPromptLoader, DEFAULT_CAPELLA_SYSTEM_PROMPTS } from '../prompt-loader.js';
 import {
   ARCHITECTURE_SCHEMA,
   type KbEntity,
@@ -47,6 +48,7 @@ import {
   artifactLineage,
   buildStageFingerprint,
   completeStage,
+  effectiveSessionTimeoutMs,
   maybeReuseStage,
   publishTextAsset,
   resolveStageIdentity,
@@ -176,22 +178,31 @@ export async function runArchitectureStage(
     },
     { pipelineTestingMode: input.pipelineTestingMode },
   );
+  const systemPrompt = loader.renderSystemPrompt('architecture', DEFAULT_CAPELLA_SYSTEM_PROMPTS.architecture);
   const fingerprint = buildStageFingerprint('architecture', identity, prompt, {
     schema: ARCHITECTURE_SCHEMA,
+    ...(input.codemapRef !== undefined && { codemap: input.codemapRef }),
+    ...(systemPrompt !== DEFAULT_CAPELLA_SYSTEM_PROMPTS.architecture && {
+      systemPromptSha256: sha256Bytes(systemPrompt),
+    }),
   });
   const reused = await maybeReuseStage(input, 'architecture', fingerprint, isArchitectureValue, identity, startedAt);
   if (reused) return reused;
+
+  const codemapContext =
+    input.codemapRef !== undefined
+      ? await loadCodemapPromptContext(input.codemapRef.dirPath, undefined, input.codemapRef.manifestSha256)
+      : '';
+  const archUserPrompt = codemapContext ? `${prompt}\n\n${codemapContext}` : prompt;
 
   const response = await runtime.executor.run<unknown>({
     stage: 'architecture',
     role: 'large',
     cwd: input.repoPath,
-    systemPrompt:
-      'You are the knowledge-base synthesizer of a security audit. Describe the security-relevant architecture ' +
-      'of the codebase and return the complete knowledge base as structured output.',
-    userPrompt: prompt,
+    systemPrompt,
+    userPrompt: archUserPrompt,
     maxTurns: ARCHITECTURE_MAX_TURNS,
-    timeoutMs: input.timeoutMs,
+    timeoutMs: effectiveSessionTimeoutMs(input.timeoutMs, runtime),
     tools: runtime.repositoryTools,
     outputSchema: Type.Unsafe(ARCHITECTURE_SCHEMA),
     signal: runtime.signal,
@@ -250,9 +261,13 @@ export async function runThreatModelStage(
     { ...THREAT_MODEL_TOOLS, KB_DIR: 'the host-provided context below' },
     { pipelineTestingMode: input.pipelineTestingMode },
   )}\n\n${buildKnowledgeBaseContext(architecture.value.knowledgeBase)}`;
+  const systemPrompt = loader.renderSystemPrompt('threat_model', DEFAULT_CAPELLA_SYSTEM_PROMPTS.threat_model);
   const fingerprint = buildStageFingerprint('threat-model', identity, prompt, {
     architecture: artifactLineage(input.architectureArtifact),
     schema: THREAT_MODEL_SCHEMA,
+    ...(systemPrompt !== DEFAULT_CAPELLA_SYSTEM_PROMPTS.threat_model && {
+      systemPromptSha256: sha256Bytes(systemPrompt),
+    }),
   });
   const reused = await maybeReuseStage(
     input,
@@ -279,12 +294,10 @@ export async function runThreatModelStage(
     stage: 'threat-model',
     role: 'medium',
     cwd: input.repoPath,
-    systemPrompt:
-      'You are the security architect of a security audit. Synthesize the threat model from the supplied knowledge ' +
-      'base and return the deployment-intent verdict as its own field.',
+    systemPrompt,
     userPrompt: prompt,
     maxTurns: THREAT_MODEL_MAX_TURNS,
-    timeoutMs: input.timeoutMs,
+    timeoutMs: effectiveSessionTimeoutMs(input.timeoutMs, runtime),
     tools: runtime.repositoryTools,
     outputSchema: Type.Unsafe(THREAT_MODEL_SCHEMA),
     signal: runtime.signal,
@@ -335,25 +348,34 @@ export async function runPlanStage(
     },
     { pipelineTestingMode: input.pipelineTestingMode },
   )}\n\n${buildKnowledgeBaseContext(architecture.value.knowledgeBase)}\n\n<capella_threat_model>\n${threatModel.value.threatModel}\n</capella_threat_model>`;
+  const systemPrompt = loader.renderSystemPrompt('plan', DEFAULT_CAPELLA_SYSTEM_PROMPTS.plan);
   const fingerprint = buildStageFingerprint('plan', identity, prompt, {
     architecture: artifactLineage(input.architectureArtifact),
     threatModel: artifactLineage(input.threatModelArtifact),
     schema: PLAN_SCHEMA,
     knowledgeBaseDigest: stableJson(knowledgeBase),
+    ...(input.codemapRef !== undefined && { codemap: input.codemapRef }),
+    ...(systemPrompt !== DEFAULT_CAPELLA_SYSTEM_PROMPTS.plan && {
+      systemPromptSha256: sha256Bytes(systemPrompt),
+    }),
   });
   const reused = await maybeReuseStage(input, 'plan', fingerprint, isPlanValue, identity, startedAt);
   if (reused) return reused;
+
+  const codemapContext =
+    input.codemapRef !== undefined
+      ? await loadCodemapPromptContext(input.codemapRef.dirPath, undefined, input.codemapRef.manifestSha256)
+      : '';
+  const planUserPrompt = codemapContext ? `${prompt}\n\n${codemapContext}` : prompt;
 
   const response = await runtime.executor.run<unknown>({
     stage: 'plan',
     role: 'medium',
     cwd: input.repoPath,
-    systemPrompt:
-      'You are the strategist of a security audit. Produce an adaptive review roadmap that covers the production ' +
-      'code and return it as structured output.',
-    userPrompt: prompt,
+    systemPrompt,
+    userPrompt: planUserPrompt,
     maxTurns: PLAN_MAX_TURNS,
-    timeoutMs: input.timeoutMs,
+    timeoutMs: effectiveSessionTimeoutMs(input.timeoutMs, runtime),
     tools: runtime.repositoryTools,
     outputSchema: Type.Unsafe(PLAN_SCHEMA),
     signal: runtime.signal,

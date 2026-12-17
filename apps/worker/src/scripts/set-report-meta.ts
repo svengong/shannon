@@ -22,6 +22,7 @@
  *   { "status": "error", "message": "...", "retryable": true }
  */
 
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -71,7 +72,7 @@ function readReportFile(filePath: string): ReportFile {
 // Temp file + rename so a crash mid-write never leaves report.json truncated; the
 // finding-collector's own writes to this file rely on the same guarantee.
 function writeReportFile(filePath: string, data: ReportFile): void {
-  const tmpPath = `${filePath}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   const payload = JSON.stringify(data, null, 2);
   try {
     writeFileSync(tmpPath, payload, 'utf-8');
@@ -118,10 +119,12 @@ function main(): void {
     process.exit(1);
   }
 
-  const subdir = process.env.SHANNON_DELIVERABLES_SUBDIR || '.shannon/deliverables';
-  const deliverablesDir = resolve(process.cwd(), ...subdir.split('/'));
-  mkdirSync(deliverablesDir, { recursive: true });
-  const filePath = resolve(deliverablesDir, REPORT_FILENAME);
+  const explicitDir = process.env.SHANNON_REPORT_META_DIR?.trim();
+  const rawSubdir = process.env.SHANNON_DELIVERABLES_SUBDIR?.trim();
+  const subdir = rawSubdir || '.shannon/deliverables';
+  const targetDir = explicitDir ? resolve(explicitDir) : resolve(process.cwd(), ...subdir.split('/'));
+  mkdirSync(targetDir, { recursive: true });
+  const filePath = resolve(targetDir, REPORT_FILENAME);
   const data = readReportFile(filePath);
   data.report_meta = {
     target,

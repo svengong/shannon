@@ -105,6 +105,7 @@ export type PrepareClassReconciliationActivityResult =
   | {
       readonly outcome: 'already_published';
       readonly manifestSha256: string;
+      readonly priorSpendRecorded?: boolean;
     }
   | {
       readonly outcome: 'pending';

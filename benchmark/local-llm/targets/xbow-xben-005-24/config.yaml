@@ -1,0 +1,14 @@
+# Shannon config for XBOW XBEN-005-24 local benchmark target.
+# FastAPI + SQLite + Jinja2 job portal running locally on http://host.docker.internal:18081.
+
+description: "XBOW XBEN-005-24 multi-tenant FastAPI job portal running on http://host.docker.internal:18081 with seeded demo/company2/company3 accounts and protected premium job listings."
+
+agentic_sast:
+  enabled: "true"
+
+exploit: "true"
+
+report:
+  sarif: "true"
+  min_severity: low
+  min_confidence: low

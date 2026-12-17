@@ -20,6 +20,7 @@ import type { TSchema } from 'typebox';
 import { Value } from 'typebox/value';
 import { captureToolInvocation, decideToolOutcome } from '../../audit/trace.js';
 import type { ProviderFailureCategory } from '../../types/errors.js';
+import { runWithLlmPrefixGroup } from '../llm-concurrency-gate.js';
 import { type ModelHost, modelHost } from '../model-host.js';
 import type { ModelSelection } from '../models.js';
 import type { CapellaAgentErrorName as SharedCapellaAgentErrorName } from '../sast/capella/error-contract.js';
@@ -32,7 +33,17 @@ import type {
   CapellaTool,
 } from './capella-agent-types.js';
 import { PI_RETRY_SETTINGS } from './retry-settings.js';
+import {
+  buildRelayUserPrompt,
+  compactionReserveTokens,
+  createRelayController,
+} from './session-relay.js';
 import { PI_THINKING_LEVEL } from './thinking-level.js';
+import {
+  createReadToolOutputTool,
+  createToolOutputSpillStore,
+  createToolOutputTruncationExtension,
+} from './tool-output-truncation.js';
 
 const MAX_ERROR_LENGTH = 2_000;
 const MAX_TOOLS_PER_SESSION = 32;
@@ -163,7 +174,14 @@ function validateCallerTools(tools: readonly CapellaTool[], hasOutputSchema: boo
   const names = new Set<string>();
   for (const tool of tools) {
     const name = tool.name;
-    if (!name || names.has(name) || FORBIDDEN_TOOL_NAMES.has(name) || name === 'submit_result') {
+    if (
+      !name ||
+      names.has(name) ||
+      FORBIDDEN_TOOL_NAMES.has(name) ||
+      name === 'submit_result' ||
+      name === 'read_tool_output' ||
+      name === 'save_working_state'
+    ) {
       throw agentError('InvalidInputError', 'INVALID_TOOL_SET', 'Capella tool set contains a forbidden name.', false);
     }
     names.add(name);
@@ -235,16 +253,37 @@ function finiteNonNegative(value: number): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
-function frozenUsage(session: AgentSession, turns: number): CapellaUsage {
-  const stats = session.getSessionStats();
+function buildAccumulatedCapellaUsage(
+  accumulated: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number },
+  session: AgentSession | undefined,
+  turns: number,
+): CapellaUsage {
+  const stats = session?.getSessionStats();
   return Object.freeze({
-    inputTokens: finiteNonNegative(stats.tokens.input),
-    outputTokens: finiteNonNegative(stats.tokens.output),
-    cacheReadTokens: finiteNonNegative(stats.tokens.cacheRead),
-    cacheWriteTokens: finiteNonNegative(stats.tokens.cacheWrite),
-    costUsd: finiteNonNegative(stats.cost),
+    inputTokens: finiteNonNegative(accumulated.inputTokens + (stats?.tokens.input ?? 0)),
+    outputTokens: finiteNonNegative(accumulated.outputTokens + (stats?.tokens.output ?? 0)),
+    cacheReadTokens: finiteNonNegative(accumulated.cacheReadTokens + (stats?.tokens.cacheRead ?? 0)),
+    cacheWriteTokens: finiteNonNegative(accumulated.cacheWriteTokens + (stats?.tokens.cacheWrite ?? 0)),
+    costUsd: finiteNonNegative(accumulated.costUsd + (stats?.cost ?? 0)),
     turns: finiteNonNegative(turns),
   });
+}
+
+function addHopCapellaStats(
+  accumulated: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number },
+  session: AgentSession | undefined,
+): void {
+  const stats = session?.getSessionStats();
+  if (!stats) return;
+  accumulated.inputTokens += finiteNonNegative(stats.tokens.input);
+  accumulated.outputTokens += finiteNonNegative(stats.tokens.output);
+  accumulated.cacheReadTokens += finiteNonNegative(stats.tokens.cacheRead);
+  accumulated.cacheWriteTokens += finiteNonNegative(stats.tokens.cacheWrite);
+  accumulated.costUsd += finiteNonNegative(stats.cost);
+}
+
+function isAbortOnly(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }
 
 function isAbortLike(error: unknown): boolean {
@@ -307,13 +346,21 @@ function normalizeRunFailure(
   termination: TerminationReason | undefined,
   signal: AbortSignal,
   host: ModelHost,
+  usage?: CapellaUsage,
 ): Error {
   if (termination === 'cancellation') {
-    return error instanceof CapellaCancellationError ? error : cancellationError(signal);
+    const cause = error instanceof CapellaCancellationError ? error : cancellationError(signal);
+    if (error instanceof CapellaCancellationError) return error;
+    return usage !== undefined ? new CapellaCancellationError(usage, cause) : cause;
   }
-  if (error instanceof CapellaAgentError) return error;
+  if (error instanceof CapellaAgentError) {
+    if (usage !== undefined && error.usage === undefined) {
+      return agentError(error.name, error.code, error.message, error.retryable, usage, error.providerCategory);
+    }
+    return error;
+  }
   if (termination === 'timeout') {
-    return agentError('AgentExecutionError', 'TIMEOUT', 'Capella session timed out.', true);
+    return agentError('AgentExecutionError', 'TIMEOUT', 'Capella session timed out.', true, usage);
   }
   if (termination === 'turn-limit') {
     return agentError(
@@ -321,9 +368,10 @@ function normalizeRunFailure(
       'TURN_LIMIT',
       'An agentic SAST step ran out of turns before finishing.',
       true,
+      usage,
     );
   }
-  return classifiedModelFailure(host, error, 'SESSION_FAILURE');
+  return classifiedModelFailure(host, error, 'SESSION_FAILURE', usage);
 }
 
 class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
@@ -333,6 +381,11 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
     assertRequest(request as CapellaAgentRequest<unknown>);
     validateCallerTools(request.tools, request.outputSchema !== undefined);
 
+    const spillStore = createToolOutputSpillStore();
+    const truncationExtension = createToolOutputTruncationExtension(spillStore);
+    const readToolOutputTool = createReadToolOutputTool(spillStore);
+    const prefixGroupKey = `capella:${request.stage}:${request.role}`;
+
     const controller = new AbortController();
     let termination: TerminationReason | undefined;
     let session: AgentSession | undefined;
@@ -340,6 +393,13 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
     let timeout: NodeJS.Timeout | undefined;
     let turnCount = 0;
     let operationCount = 0;
+    const accumulatedUsage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      costUsd: 0,
+    };
     const terminate = (reason: TerminationReason): void => {
       if (termination !== undefined) return;
       termination = reason;
@@ -365,7 +425,27 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
       }
 
       const submit = request.outputSchema ? createCapturedSubmission(request.outputSchema) : undefined;
-      const customTools = [...request.tools, ...(submit ? [submit.tool] : [])];
+      let plannedRelay = false;
+      const relayController = createRelayController({
+        contextWindow: selection.model.contextWindow,
+        ...(submit !== undefined && {
+          submission: {
+            required: true,
+            isSubmitted: () => submit.getCount() > 0,
+            finishHint: 'Call `submit_result` with your final structured JSON before concluding.',
+          },
+        }),
+        onPlannedRelayReady: () => {
+          plannedRelay = true;
+          void session?.abort().catch(() => undefined);
+        },
+      });
+      const customTools = [
+        ...request.tools,
+        readToolOutputTool,
+        ...(relayController.enabled && relayController.maxRelays > 0 ? [relayController.tool] : []),
+        ...(submit ? [submit.tool] : []),
+      ];
       const toolNames = customTools.map((tool) => tool.name);
       const systemPrompt = submit
         ? `${request.systemPrompt}\n\nYou MUST call submit_result exactly once as your final action. Do not output JSON as text.`
@@ -373,123 +453,183 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
       const agentDir = getAgentDir();
       const settingsManager = SettingsManager.inMemory({
         retry: PI_RETRY_SETTINGS,
-        compaction: { enabled: true },
+        compaction: {
+          enabled: true,
+          reserveTokens: compactionReserveTokens(selection.model.contextWindow),
+        },
       });
 
-      const resourceLoader = new DefaultResourceLoader({
-        cwd: request.cwd,
-        agentDir,
-        settingsManager,
-        systemPrompt,
-        appendSystemPrompt: [],
-        noExtensions: true,
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: true,
-      });
-      await raceWithAbort(resourceLoader.reload(), controller.signal);
-
-      const sessionPromise = createAgentSession({
-        cwd: request.cwd,
-        agentDir,
-        model: selection.model,
-        thinkingLevel: PI_THINKING_LEVEL,
-        modelRuntime: selection.modelRuntime,
-        noTools: 'all',
-        tools: toolNames,
-        customTools,
-        resourceLoader,
-        sessionManager: SessionManager.inMemory(),
-        settingsManager,
-      });
-      try {
-        ({ session } = await raceWithAbort(sessionPromise, controller.signal));
-      } catch (error) {
-        void sessionPromise.then(
-          async ({ session: lateSession }) => {
-            await lateSession.abort().catch(() => undefined);
-            try {
-              lateSession.dispose();
-            } catch {
-              // The late session is already aborted; cleanup remains best effort.
-            }
-          },
-          () => undefined,
-        );
-        throw error;
-      }
-
-      if (controller.signal.aborted) {
-        await session.abort().catch(() => undefined);
-      } else {
-        controller.signal.addEventListener('abort', () => void session?.abort().catch(() => undefined), {
-          once: true,
-        });
-      }
-
-      // Re-check the live session's tools against the intended set. If pi registered anything extra
-      // or dropped one, tool isolation broke, so fail closed before the model runs.
-      const configuredToolNames = session
-        .getAllTools()
-        .map((tool) => tool.name)
-        .sort();
-      if (configuredToolNames.join('\0') !== [...toolNames].sort().join('\0')) {
-        throw agentError(
-          'ConfigurationError',
-          'INVALID_TOOL_SET',
-          'An agentic SAST step could not start with the tools it needs.',
-          false,
-        );
-      }
-
+      const traceLog = request.log;
+      const runStartedAt = Date.now();
       let invalidSubmission = false;
       let pendingProviderError: unknown;
-      // Per-session trace correlation lives here in the executor; the injected sink is a
-      // stateless emitter, safe to share across the stage's sessions.
-      const traceLog = request.log;
-      const pendingTrace = new Map<string, { readonly tool: string; readonly startedAt: number }>();
-      unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-        if (event.type === 'tool_execution_start') {
-          operationCount += 1;
-          if (traceLog !== undefined) {
-            const invocation = captureToolInvocation(event.toolName, event.args);
-            pendingTrace.set(event.toolCallId, { tool: event.toolName, startedAt: Date.now() });
-            if (invocation !== undefined) traceLog.toolCall(invocation);
-          }
-          return;
+      let promptError: unknown;
+      let hopPrompt = request.userPrompt;
+
+      while (true) {
+        if (controller.signal.aborted) break;
+        plannedRelay = false;
+        // Rebuild per hop so session.dispose() invalidating the previous ExtensionRuntime never leaves a stale ctx.
+        const resourceLoader = new DefaultResourceLoader({
+          cwd: request.cwd,
+          agentDir,
+          settingsManager,
+          systemPrompt,
+          appendSystemPrompt: [],
+          extensionFactories: [truncationExtension, relayController.extension],
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+        });
+        await raceWithAbort(resourceLoader.reload(), controller.signal);
+        if (controller.signal.aborted) break;
+        const sessionPromise = createAgentSession({
+          cwd: request.cwd,
+          agentDir,
+          model: selection.model,
+          thinkingLevel: PI_THINKING_LEVEL,
+          modelRuntime: selection.modelRuntime,
+          noTools: 'all',
+          tools: toolNames,
+          customTools,
+          resourceLoader,
+          sessionManager: SessionManager.inMemory(),
+          settingsManager,
+        });
+        try {
+          ({ session } = await raceWithAbort(sessionPromise, controller.signal));
+        } catch (error) {
+          void sessionPromise.then(
+            async ({ session: lateSession }) => {
+              await lateSession.abort().catch(() => undefined);
+              try {
+                lateSession.dispose();
+              } catch {
+                // The late session is already aborted; cleanup remains best effort.
+              }
+            },
+            () => undefined,
+          );
+          throw error;
         }
-        if (event.type === 'tool_execution_end') {
-          if (event.toolName === 'submit_result' && event.isError) invalidSubmission = true;
-          if (traceLog !== undefined) {
-            const pending = pendingTrace.get(event.toolCallId);
-            if (pending !== undefined) {
-              pendingTrace.delete(event.toolCallId);
-              const outcome = decideToolOutcome(pending.tool, event.isError, Date.now() - pending.startedAt, undefined);
-              if (outcome !== undefined) traceLog.toolOutcome(outcome);
+        if (controller.signal.aborted) break;
+
+        const onControllerAbort = (): void => {
+          void session?.abort().catch(() => undefined);
+        };
+        if (controller.signal.aborted) {
+          await session.abort().catch(() => undefined);
+        } else {
+          controller.signal.addEventListener('abort', onControllerAbort, { once: true });
+        }
+
+        // Re-check the live session's tools against the intended set. If pi registered anything extra
+        // or dropped one, tool isolation broke, so fail closed before the model runs.
+        const configuredToolNames = session
+          .getAllTools()
+          .map((tool) => tool.name)
+          .sort();
+        if (configuredToolNames.join('\0') !== [...toolNames].sort().join('\0')) {
+          controller.signal.removeEventListener('abort', onControllerAbort);
+          throw agentError(
+            'ConfigurationError',
+            'INVALID_TOOL_SET',
+            'An agentic SAST step could not start with the tools it needs.',
+            false,
+          );
+        }
+
+        const pendingTrace = new Map<string, { readonly tool: string; readonly startedAt: number }>();
+        unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+          if (event.type === 'tool_execution_start') {
+            operationCount += 1;
+            if (traceLog !== undefined) {
+              const invocation = captureToolInvocation(event.toolName, event.args);
+              pendingTrace.set(event.toolCallId, { tool: event.toolName, startedAt: Date.now() });
+              if (invocation !== undefined) traceLog.toolCall(invocation);
+            }
+            return;
+          }
+          if (event.type === 'tool_execution_end') {
+            if (event.toolName === 'submit_result' && event.isError) invalidSubmission = true;
+            if (traceLog !== undefined) {
+              const pending = pendingTrace.get(event.toolCallId);
+              if (pending !== undefined) {
+                pendingTrace.delete(event.toolCallId);
+                const outcome = decideToolOutcome(pending.tool, event.isError, Date.now() - pending.startedAt, undefined);
+                if (outcome !== undefined) traceLog.toolOutcome(outcome);
+              }
+            }
+            return;
+          }
+          if (event.type !== 'turn_end') return;
+
+          turnCount += 1;
+          const message: AgentMessage = event.message;
+          if (message.role === 'assistant' && message.stopReason === 'error') {
+            pendingProviderError ??= message;
+          }
+          const needsAnotherTurn = message.role === 'assistant' && message.stopReason === 'toolUse';
+          if (turnCount >= request.maxTurns && needsAnotherTurn && (submit?.getCount() ?? 0) === 0) {
+            terminate('turn-limit');
+          }
+        });
+
+        let handoff: ReturnType<typeof relayController.consumePendingHandoff> = null;
+        try {
+          try {
+            if (controller.signal.aborted) {
+              throw cancellationError(controller.signal);
+            }
+            await raceWithAbort(
+              runWithLlmPrefixGroup(prefixGroupKey, () =>
+                session!.prompt(hopPrompt, { expandPromptTemplates: false }),
+              ),
+              controller.signal,
+            );
+          } catch (error) {
+            if (!(plannedRelay && termination === undefined && !controller.signal.aborted && isAbortOnly(error))) {
+              promptError = error;
             }
           }
-          return;
-        }
-        if (event.type !== 'turn_end') return;
 
-        turnCount += 1;
-        const message: AgentMessage = event.message;
-        if (message.role === 'assistant' && message.stopReason === 'error') {
-          pendingProviderError ??= message;
+          if (
+            termination === undefined &&
+            pendingProviderError === undefined &&
+            promptError === undefined &&
+            (submit?.getCount() ?? 0) === 0
+          ) {
+            handoff = relayController.consumePendingHandoff();
+          }
+        } finally {
+          controller.signal.removeEventListener('abort', onControllerAbort);
+          try {
+            unsubscribe?.();
+            unsubscribe = undefined;
+          } catch {
+            // Best effort cleanup
+          }
+          addHopCapellaStats(accumulatedUsage, session);
+          try {
+            session?.dispose();
+          } catch {
+            // Best effort cleanup
+          }
+          session = undefined;
         }
-        const needsAnotherTurn = message.role === 'assistant' && message.stopReason === 'toolUse';
-        if (turnCount >= request.maxTurns && needsAnotherTurn && (submit?.getCount() ?? 0) === 0) {
-          terminate('turn-limit');
-        }
-      });
 
-      const runStartedAt = Date.now();
-      let promptError: unknown;
-      try {
-        await raceWithAbort(session.prompt(request.userPrompt, { expandPromptTemplates: false }), controller.signal);
-      } catch (error) {
-        promptError = error;
+        if (handoff !== null) {
+          hopPrompt = buildRelayUserPrompt(
+            request.userPrompt,
+            relayController.getRelaysCompleted(),
+            relayController.maxRelays,
+            handoff,
+          );
+          continue;
+        }
+        break;
       }
 
       const outcome: SessionOutcome = {
@@ -498,7 +638,7 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
         invalidSubmission: invalidSubmission || (submit?.getInvalid() ?? false),
         pendingProviderError,
         promptError,
-        usage: frozenUsage(session, turnCount),
+        usage: buildAccumulatedCapellaUsage(accumulatedUsage, session, turnCount),
       };
       const output = this.resolveOutcome<T>(request, outcome, termination, selection.model.contextWindow);
 
@@ -510,7 +650,8 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
 
       return { output, usage: outcome.usage };
     } catch (error) {
-      const surfacedError = normalizeRunFailure(error, termination, request.signal, this.host);
+      const currentUsage = buildAccumulatedCapellaUsage(accumulatedUsage, session, turnCount);
+      const surfacedError = normalizeRunFailure(error, termination, request.signal, this.host, currentUsage);
       throw surfacedError;
     } finally {
       if (timeout) clearTimeout(timeout);
@@ -525,6 +666,7 @@ class StandaloneCapellaAgentExecutor implements CapellaAgentExecutor {
       } catch {
         // Session cleanup is best effort after abort or completion.
       }
+      await spillStore.dispose();
     }
   }
 

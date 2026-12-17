@@ -5,10 +5,12 @@
 // as published by the Free Software Foundation.
 
 import { fs, path } from 'zx';
-import { ASSEMBLED_REPORT_FILENAME, deliverablesDir } from '../paths.js';
+import { deliverablesDir, REPORT_EVIDENCE_INPUT_FILENAME } from '../paths.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
 import { ErrorCode } from '../types/errors.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
+import { atomicWrite } from '../utils/file-io.js';
+import { WorkspaceLockLostError } from '../utils/workspace-lock.js';
 import { PentestError } from './error-handling.js';
 import { renderExploitDeliverable } from './exploit-renderer.js';
 import { readCommittedFile } from './git-manager.js';
@@ -100,6 +102,59 @@ async function renderCommittedEmptyClass(dir: string, vulnerabilityClass: Reconc
   return renderExploitDeliverable(vulnerabilityClass, [], new Map());
 }
 
+const REPORT_FINDING_HEADING_RE = /^###\s+([A-Z]+-\d+):\s*(.+)$/u;
+
+/**
+ * Build a compact table of contents placed at the very top of `comprehensive_security_assessment_report.input.md`
+ * so the L4 report agent always sees every finding ID and its exact line range even when Pi truncates
+ * the initial `read` call at 50 KB. Returns `null` when zero finding headings exist (preserving minimal fixtures verbatim).
+ */
+export function buildReportFindingIndexHeader(sections: readonly string[]): string | null {
+  if (sections.length === 0) return null;
+  const body = sections.join('\n\n');
+  const bodyLines = body.split('\n');
+  const rawEntries: Array<{
+    readonly id: string;
+    readonly title: string;
+    readonly bodyStartLine: number;
+    readonly bodyEndLine: number;
+  }> = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const match = REPORT_FINDING_HEADING_RE.exec(bodyLines[i] ?? '');
+    if (!match) continue;
+    const bodyStartLine = i + 1;
+    if (rawEntries.length > 0) {
+      const prev = rawEntries[rawEntries.length - 1]!;
+      rawEntries[rawEntries.length - 1] = { ...prev, bodyEndLine: bodyStartLine - 1 };
+    }
+    rawEntries.push({
+      id: match[1]!,
+      title: match[2]!.trim().replace(/\|/gu, '\\|').slice(0, 96),
+      bodyStartLine,
+      bodyEndLine: bodyLines.length,
+    });
+  }
+  if (rawEntries.length === 0) return null;
+
+  const classes = new Set(rawEntries.map((entry) => entry.id.split('-')[0] ?? entry.id));
+  const introLines = [
+    `## Complete Finding Index (${rawEntries.length} findings across ${classes.size} classes)`,
+    '',
+    'Read EVERY finding listed below (when `read` truncates at 50 KB, call `read(path="...input.md", offset=<startLine>, limit=400)` to inspect remaining sections). Record every non-restatement via `add_finding(..., inherit_evidence: true)`.',
+    '',
+    '| # | Finding ID | Lines | Title |',
+    '|---:|---|---|---|',
+  ];
+  // 2-pass exact line calculation: prefix lines = 2 ('<!-- ... -->', '') + introLines + N rows + 2 ('', '').
+  const prefixLineCount = 2 + introLines.length + rawEntries.length + 1;
+  const rows = rawEntries.map((entry, idx) => {
+    const startLine = prefixLineCount + entry.bodyStartLine;
+    const endLine = prefixLineCount + entry.bodyEndLine;
+    return `| ${idx + 1} | \`${entry.id}\` | L${startLine}-L${endLine} | ${entry.title} |`;
+  });
+  return [...introLines, ...rows].join('\n');
+}
+
 async function assembleFinalReportInternal(
   sourceDir: string,
   deliverablesSubdir: string | undefined,
@@ -157,6 +212,8 @@ async function assembleFinalReportInternal(
           break;
         }
       } catch (error) {
+        if (error instanceof WorkspaceLockLostError) throw error;
+        if (error instanceof PentestError && error.retryable) throw error;
         if (!collectClassFailures) throw error;
         const err = error as Error;
         logger.warn(`Could not read ${candidate}: ${err.message}`);
@@ -187,17 +244,22 @@ async function assembleFinalReportInternal(
     }
   }
 
-  const finalContent = sections.join('\n\n');
-  const finalReportPath = path.join(dir, ASSEMBLED_REPORT_FILENAME);
+  const bodyContent = sections.join('\n\n');
+  const indexHeader = buildReportFindingIndexHeader(sections);
+  const finalContent = indexHeader
+    ? `<!-- SHANNON_REPORT_EVIDENCE_INPUT -->\n\n${indexHeader}\n\n${bodyContent}`
+    : `<!-- SHANNON_REPORT_EVIDENCE_INPUT -->\n\n${bodyContent}`;
+  const inputBundlePath = path.join(dir, REPORT_EVIDENCE_INPUT_FILENAME);
 
   try {
     await fs.ensureDir(dir);
-    await fs.writeFile(finalReportPath, finalContent);
-    logger.info(`Final report assembled at ${finalReportPath}`);
+    await atomicWrite(inputBundlePath, finalContent);
+    logger.info(`Report evidence input bundle assembled at ${inputBundlePath}`);
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) throw error;
     const err = error as Error;
-    throw new PentestError(`Failed to write final report: ${err.message}`, 'filesystem', false, {
-      finalReportPath,
+    throw new PentestError(`Failed to write report evidence input bundle: ${err.message}`, 'filesystem', false, {
+      finalReportPath: inputBundlePath,
       originalError: err.message,
     });
   }

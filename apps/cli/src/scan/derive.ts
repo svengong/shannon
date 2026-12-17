@@ -61,9 +61,26 @@ export interface DerivedPhase {
   readonly agents: readonly DerivedAgent[];
 }
 
-/** Terminal = anything other than an open, running execution. */
+/** Only known closed statuses are safe to read as results. */
 export function isTerminal(status: string): boolean {
-  return status !== 'RUNNING' && status !== 'UNSPECIFIED';
+  return ['COMPLETED', 'FAILED', 'CANCELLED', 'CANCELED', 'TERMINATED', 'TIMED_OUT', 'CONTINUED_AS_NEW'].includes(status);
+}
+
+function runningShardedExploitMap(
+  state: PipelineState | null,
+  temporalStatus: string,
+): Map<string, OperationalStageState> {
+  const running = new Map<string, OperationalStageState>();
+  if (isTerminal(temporalStatus)) return running;
+  for (const stage of Object.values(state?.operationalStages ?? {})) {
+    if (stage.status !== 'running') continue;
+    const match = /^exploit-lane:([a-z]+)$/u.exec(stage.key);
+    const vulnClass = match?.[1];
+    if (vulnClass !== undefined) {
+      running.set(`${vulnClass}-exploit`, stage);
+    }
+  }
+  return running;
 }
 
 /**
@@ -77,7 +94,10 @@ export function isTerminal(status: string): boolean {
 function classFailureApplies(name: string, state: PipelineState | null): boolean {
   if (!state) return false;
   const vulnClass = agentClass(name);
-  if (!state.failedPipelines.some((f) => f.vulnType === vulnClass)) return false;
+  const hasClassFailure =
+    state.failedPipelines.some((f) => f.vulnType === vulnClass) ||
+    (state.partialReasons ?? []).some((r) => r.code === 'class_pipeline_failed' && r.vulnerabilityClass === vulnClass);
+  if (!hasClassFailure) return false;
   const reconciliationFailed = (state.failedReconciliations ?? []).some((r) => r.vulnerabilityClass === vulnClass);
   const isAnalysisAgent = name.endsWith('-vuln');
   return !(reconciliationFailed && isAnalysisAgent);
@@ -112,9 +132,17 @@ function agentState(name: string, state: PipelineState | null, running: Set<stri
  * the worker's raw error for the failed class, not vetted for display, so it is reduced to
  * a boolean before reaching safeFailureDetail's fixed sentence.
  */
-function agentError(name: string, state: PipelineState | null, byAgent: Map<string, RunningAgent>): string | undefined {
+function agentError(
+  name: string,
+  state: PipelineState | null,
+  byAgent: Map<string, RunningAgent>,
+  shardedLastFailure?: string,
+): string | undefined {
   const hasFailure =
-    classFailureApplies(name, state) || byAgent.get(name)?.lastFailure !== undefined || state?.failedAgent === name;
+    classFailureApplies(name, state) ||
+    byAgent.get(name)?.lastFailure !== undefined ||
+    shardedLastFailure !== undefined ||
+    state?.failedAgent === name;
   return safeFailureDetail(hasFailure);
 }
 
@@ -148,6 +176,9 @@ export function phaseGlyphState(states: readonly RunState[]): RunState {
 export function deriveAgentStates(input: RenderInput): Map<string, RunState> {
   const pipeline = pipelineForState(input.state);
   const runningSet = new Set(input.running.filter((runner) => runner.kind === 'agent').map((runner) => runner.agent));
+  for (const agentName of runningShardedExploitMap(input.state, input.temporalStatus).keys()) {
+    runningSet.add(agentName);
+  }
   const terminal = isTerminal(input.temporalStatus);
 
   let frontier = -1;
@@ -218,6 +249,10 @@ function lowercaseFirst(label: string): string {
 export function derivePipeline(input: RenderInput, now: number): DerivedPhase[] {
   const states = deriveAgentStates(input);
   const byAgent = new Map(input.running.map((r) => [r.agent, r]));
+  const shardedRunningByAgent = runningShardedExploitMap(input.state, input.temporalStatus);
+  const shardedRunners = input.running.filter((r) => r.agent === 'exploit-lanes');
+  const singleShardedRunner =
+    shardedRunners.length === 1 && shardedRunningByAgent.size === 1 ? shardedRunners[0] : undefined;
   const pipeline = pipelineForState(input.state);
 
   const agentPhases = pipeline.map((phase) => {
@@ -225,14 +260,22 @@ export function derivePipeline(input: RenderInput, now: number): DerivedPhase[] 
       const state = states.get(a.name) ?? 'pending';
       const metrics = input.state?.agentMetrics[a.name];
       const runner = byAgent.get(a.name);
-      const error = agentError(a.name, input.state, byAgent);
+      const shardedOp = shardedRunningByAgent.get(a.name);
+      const startedAt = runner?.startedAt ?? shardedOp?.startedAt;
+      const attempt = runner?.attempt ?? (shardedOp !== undefined ? singleShardedRunner?.attempt : undefined);
+      const error = agentError(
+        a.name,
+        input.state,
+        byAgent,
+        shardedOp !== undefined ? singleShardedRunner?.lastFailure : undefined,
+      );
       return {
         name: a.name,
         label: a.label,
         state,
         durationMs: state === 'completed' && metrics ? metrics.durationMs : null,
-        runningElapsedMs: state === 'running' && runner?.startedAt !== undefined ? now - runner.startedAt : null,
-        attempt: state === 'running' && runner ? runner.attempt : null,
+        runningElapsedMs: state === 'running' && startedAt !== undefined ? now - startedAt : null,
+        attempt: state === 'running' && attempt !== undefined ? attempt : null,
         ...(error !== undefined && { error }),
       };
     });
@@ -250,7 +293,9 @@ export function derivePipeline(input: RenderInput, now: number): DerivedPhase[] 
   // Operational rows merge two sources: stages the worker has persisted (durable truth,
   // including terminal outcomes) and pending activities whose stage record has not landed
   // yet. Persisted keys win, so a stage is never listed twice while the two views overlap.
-  const persistedOperations = Object.values(input.state?.operationalStages ?? {});
+  const persistedOperations = Object.values(input.state?.operationalStages ?? {}).filter(
+    (operation) => !operation.key.startsWith('exploit-lane:'),
+  );
   const persistedKeys = new Set(persistedOperations.map((operation) => operation.key));
   const { runningFamilies, stepByFamily } = operationFamilyView(input.running, persistedOperations);
   const unpersistedRunning = input.running

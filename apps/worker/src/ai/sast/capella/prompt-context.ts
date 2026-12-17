@@ -4,7 +4,7 @@
 // it under the terms of the GNU Affero General Public License version 3
 // as published by the Free Software Foundation.
 
-import { stableJson } from './artifacts.js';
+import { compactStableJson, stableJson } from './artifacts.js';
 import type { CapellaFinding } from './finding-types.js';
 import type { Investigation, KbResult } from './schemas.js';
 
@@ -130,9 +130,23 @@ export function buildKnowledgeBaseContext(knowledgeBase: KbResult): string {
   ].join('\n');
 }
 
-/** Embed the immutable current finding set for verdict stages. */
+/** Embed the immutable current finding set for verdict stages (timestamps stripped, compact JSON). */
 export function buildFindingsContext(findings: readonly CapellaFinding[]): string {
-  const ordered = [...findings].sort((left, right) => compareText(left.id, right.id));
+  const ordered = [...findings]
+    .sort((left, right) => compareText(left.id, right.id))
+    .map((finding) => {
+      const { recordedAt: _recordedAt, history, ...rest } = finding;
+      const cleanHistory = Array.isArray(history)
+        ? history.map((entry) => {
+            const { timestamp: _ts, ...entryRest } = entry as unknown as Record<string, unknown>;
+            return entryRest;
+          })
+        : history;
+      return {
+        ...rest,
+        ...(cleanHistory !== undefined && { history: cleanHistory }),
+      };
+    });
   return [
     '## Shannon host-provided findings',
     '',
@@ -140,7 +154,7 @@ export function buildFindingsContext(findings: readonly CapellaFinding[]): strin
     'Use repository tools only for the source paths cited by these records.',
     '',
     '<capella_findings_json>',
-    stableJson(ordered).trimEnd(),
+    compactStableJson(ordered),
     '</capella_findings_json>',
   ].join('\n');
 }
@@ -151,21 +165,39 @@ export function buildResearchAssignment(
   knowledgeBase: KbResult,
 ): string {
   const referenced = new Set(investigation.kb_references ?? []);
-  const kbEntries = [...knowledgeBase.entities, ...knowledgeBase.vulnerabilities]
-    .filter((entry) => referenced.size === 0 || [...referenced].some((ref) => ref.includes(entry.name)))
-    .sort((left, right) => compareText(left.name, right.name));
+  // When an investigation has empty `kb_references`, do NOT dump the entire entities+vulnerabilities
+  // graph; supply the shared static KB index first so parallel audits hit a stable KV prefix.
+  const kbEntries =
+    referenced.size === 0
+      ? []
+      : [...knowledgeBase.entities, ...knowledgeBase.vulnerabilities]
+          .filter((entry) => [...referenced].some((ref) => ref.includes(entry.name)))
+          .sort((left, right) => compareText(left.name, right.name));
   return [
+    '## Shannon host-provided knowledge base index',
+    '',
+    '<capella_kb_index>',
+    knowledgeBase.index.trimEnd(),
+    '</capella_kb_index>',
+    '',
     '## Your assignment',
     '',
     `Question: ${investigation.question}`,
     '',
     'Flagged target files:',
     ...[...flaggedFiles].sort().map((file) => `- ${file}`),
-    '',
-    'The referenced KB entries are embedded below. Use this content directly; do not look for KB Markdown files in the repository.',
-    '',
-    '<capella_referenced_kb_json>',
-    stableJson(kbEntries).trimEnd(),
-    '</capella_referenced_kb_json>',
+    ...(kbEntries.length > 0
+      ? [
+          '',
+          'The referenced KB entries are embedded below. Use this content directly; do not look for KB Markdown files in the repository.',
+          '',
+          '<capella_referenced_kb_json>',
+          stableJson(kbEntries).trimEnd(),
+          '</capella_referenced_kb_json>',
+        ]
+      : [
+          '',
+          'No extra KB entity records were attached for this investigation; rely on the KB index above and verify directly in source code.',
+        ]),
   ].join('\n');
 }

@@ -1,0 +1,1 @@
+You statically confirm survivors against source. This engine has no execution sandbox, so reached-sink source evidence is required.

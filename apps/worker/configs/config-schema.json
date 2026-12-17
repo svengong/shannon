@@ -188,6 +188,25 @@
       "minLength": 1,
       "maxLength": 500,
       "pattern": "\\S"
+    },
+    "concurrency": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Optional concurrency overrides (overridden by explicit env/CLI flags when set).",
+      "properties": {
+        "global_llm": { "$ref": "#/$defs/concurrency_global_llm" },
+        "max_lanes": { "$ref": "#/$defs/concurrency_max_lanes" },
+        "lane_instances": { "$ref": "#/$defs/concurrency_lane_instances" },
+        "pre_recon": { "$ref": "#/$defs/concurrency_pre_recon" },
+        "recon": { "$ref": "#/$defs/concurrency_recon" },
+        "capella_triage": { "$ref": "#/$defs/concurrency_capella_triage" },
+        "capella_audit": { "$ref": "#/$defs/concurrency_capella_verdict" },
+        "capella_review": { "$ref": "#/$defs/concurrency_capella_verdict" },
+        "capella_critic": { "$ref": "#/$defs/concurrency_capella_verdict" },
+        "capella_confirm": { "$ref": "#/$defs/concurrency_capella_verdict" },
+        "capella_calibrate": { "$ref": "#/$defs/concurrency_capella_verdict" }
+      },
+      "additionalProperties": false
     }
   },
   "anyOf": [
@@ -198,10 +217,53 @@
     { "required": ["agentic_sast"] },
     { "required": ["exploit"] },
     { "required": ["report"] },
-    { "required": ["rules_of_engagement"] }
+    { "required": ["rules_of_engagement"] },
+    { "required": ["concurrency"] }
   ],
   "additionalProperties": false,
   "$defs": {
+    "concurrency_global_llm": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 64 },
+        { "type": "string", "pattern": "^(?:[1-9]|[1-5][0-9]|6[0-4])$" }
+      ]
+    },
+    "concurrency_max_lanes": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 12 },
+        { "type": "string", "pattern": "^(?:[1-9]|1[0-2])$" }
+      ]
+    },
+    "concurrency_lane_instances": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 5 },
+        { "type": "string", "pattern": "^[1-5]$" }
+      ]
+    },
+    "concurrency_pre_recon": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 5 },
+        { "type": "string", "pattern": "^[1-5]$" }
+      ]
+    },
+    "concurrency_recon": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 6 },
+        { "type": "string", "pattern": "^[1-6]$" }
+      ]
+    },
+    "concurrency_capella_triage": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 12 },
+        { "type": "string", "pattern": "^(?:[1-9]|1[0-2])$" }
+      ]
+    },
+    "concurrency_capella_verdict": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 12 },
+        { "type": "string", "pattern": "^(?:[1-9]|1[0-2])$" }
+      ]
+    },
     "rule": {
       "type": "object",
       "description": "A single testing rule",

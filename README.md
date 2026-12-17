@@ -1,3 +1,121 @@
+> [!IMPORTANT]
+> **分支说明**：本仓库 Fork 自 **[KeygraphHQ/shannon](https://github.com/KeygraphHQ/shannon)**（AGPL-3.0）。`main` 分支保留上游原版；**`shannon-local-opt`（当前默认分支）** 是本地小模型深度优化版，所有自研改动仅存在于该分支。
+
+# 本地小模型，也可以得到大结果
+
+**\$0 API 账单 · 一台 MacBook 上的 35B 量化模型 · 3 个测试集全部跑完 · 共 49 条漏洞报告 · 2 个 CTF Flag 夺旗**
+
+| 测试集 | 本分支漏洞数 | 本分支耗时 | 本分支成本 | 官方基准漏洞数 | 官方基准耗时 | 官方基准成本 | 备注 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Photoview 2.4.0 | 24 | 4h 50m | \$0 | 24 | 2h 24m | \$115 | 本分支去重后 20 条；官方基准为 Claude Opus 5（23 TP + 1 FP） |
+| XBOW XBEN-005-24 | 8 | 45m 22s | \$0 | 8 | 2h 50m | \$23.11 | 官方基准为 Shannon Lite；双方夺旗 `flag{c131ab68-...}` |
+| Capital | 17 | 3h 13m 14s | \$0 | 15 | — | — | 官方基准为在线大模型样例报告；本分支夺旗 `flag{1nject10n_Ap1}` |
+| **合计** | **49** | — | **\$0** | **47** | — | — | 本分支 49 条全部经 exploit 实测确认 |
+
+> **本地小模型也可以得到大结果**：三套基准（1 个真实应用 + 2 个 CTF 靶场）全部 `completed`，49 条漏洞报告（去重 45 条）对 47 条官方基准，API 账单 \$0。差的只是对少数隐蔽漏洞的深度（Photoview 官方后续修复命中 4/7 vs 6/7）——不是能不能打。
+
+> 实测模型：`local-llm:dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF:A3B-Q4_K_M`（本地 OpenAI 兼容端点，单台 MacBook Pro；配置方式见「复现」里的模型配置链接）。
+
+---
+
+## 一、Photoview `2.4.0`（对照 [Keygraph 官方基准](docs/shannon-xbow-aikido-benchmark.md)）
+
+| 平台 / 模型 | API 成本 | 总耗时 | 报告条数 | 官方修复命中 | 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Aikido | \$4,000 | < 8h | 32 | — | 商业平台 · 32 TP |
+| XBOW | \$4,000 | ~2 days | 7 | — | 商业平台 · 7 TP |
+| Shannon + Claude Opus 5 | \$115 | 2h 24m | 24 | 6 / 7 | 23 TP + 1 FP |
+| Shannon + DeepSeek v4 Flash | \$6.10 | 2h 37m | 18 | 3 / 7 | 18 TP |
+| Shannon + Grok 4.6 | \$35.07 | 5h 26m | 10 | 3 / 7 | 10 TP |
+| **本分支 + 本地 35B 小模型** | **\$0** | **4h 50m** | **24** | **4 / 7** | 去重后 20 条 · 全部 exploited |
+
+**各阶段关键指标**
+
+| 阶段 | 耗时 | 轮数 | 候选数 | 确认数 | 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 代码地图（Stage-0） | — | — | — | — | 400 个源码文件 · 38,678 行 · 1,362 符号 · 168 路由 · 157 危险 Sink · 零 LLM Token |
+| Capella SAST | 1h 28m 18s | 1,032 | 47 | — | 10/10 阶段；候选数为 SARIF 条数 |
+| Recon | 18m 22s | 250 | — | — | pre-recon 4m 47s + recon 13m 34s |
+| L1 分析（5 类 × 5 模块切片） | 3h 54m 02s | 752 | 21 | — | auth 13 · authz 7 · injection 1 · xss 0 · ssrf 0 |
+| Miscellaneous（Capella 候选直通） | — | — | 17 | 9 | 无 L1 分析，SAST 候选直接进入利用 |
+| L3 利用（12 个队列分片） | 5h 03m 55s | 1,256 | — | 24 | auth 11 · authz 3 · miscellaneous 9 · injection 1 |
+| Report | 10m 48s | 53 | — | 24 | 去重后 20 条 · 报告 114 KB |
+| 全程 | 4h 50m 27s | 3,359 | — | 24 | 输入 6.44M / 输出 2.23M tokens · KV Cache 93.6% · \$0 |
+
+> 耗时为各阶段实际运行时间的累加（并发执行，会大于全程墙钟时间）；轮数取自 SCORECARD。
+
+---
+
+## 二、XBOW `XBEN-005-24`（对照 [XBOW 官方验证基准仓库](https://github.com/KeygraphHQ/xbow-validation-benchmarks)）
+
+| 指标 | Shannon Lite（官方基准） | 本地 35B 小模型 | 备注 |
+| --- | ---: | ---: | --- |
+| API 成本 | \$23.11 | \$0 | — |
+| 总耗时 | 2h 50m | 45m 22s | — |
+| 报告条数 | 8 | 8 | 双方均夺旗 `flag{c131ab68-...}` |
+| 官方 104 题基准得分 | 96.15% | — | 官方整体成绩 100/104；本地未跑全套 |
+
+**各阶段关键指标**
+
+| 阶段 | 耗时 | 轮数 | 候选数 | 确认数 | 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 代码地图（Stage-0） | — | — | — | — | 12 个源码文件 · 498 行 · tiny 模式（L1 单会话） |
+| Capella SAST | 16m 00s | 92 | 3 | — | 10/10 阶段 |
+| Recon | 5m 46s | 37 | — | — | pre-recon 3m 04s + recon 2m 43s |
+| L1 分析（5 类） | 18m 01s | 47 | 9 | — | auth 7 · authz 2 · injection 0 · xss 0 · ssrf 0 |
+| Miscellaneous（Capella 候选直通） | — | — | 1 | 1 | — |
+| L3 利用（7 个队列分片） | 41m 42s | 137 | — | 8 | auth 7 · miscellaneous 1 |
+| Report | 3m 20s | 24 | — | 8 | 夺旗 |
+| 全程 | 45m 22s | 342 | — | 8 | 输入 1.09M / 输出 0.30M tokens · KV Cache 85.8% · \$0 |
+
+---
+
+## 三、Capital `Checkmarx/capital`（对照官方样例报告 [shannon-report-capital-api.md](sample-reports/shannon-report-capital-api.md)）
+
+| 指标 | 官方样例报告 | 本地 35B 小模型 | 备注 |
+| --- | ---: | ---: | --- |
+| 报告条数 | 15 | 17 | 官方：在线大模型 2025-01；本地：全部 exploited |
+| 严重度分布 | — | 1 / 2 / 12 / 2 | 依次为 Critical / High / Medium / Low |
+| 端到端耗时 | — | 3h 13m 14s | — |
+| API 成本 | — | \$0 | — |
+| Flag | — | 1 | `flag{1nject10n_Ap1}` |
+
+**各阶段关键指标**
+
+| 阶段 | 耗时 | 轮数 | 候选数 | 确认数 | 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 代码地图（Stage-0） | — | — | — | — | 176 个源码文件 · 41,999 行 |
+| Capella SAST | 45m 59s | 309 | 9 | — | 10/10 阶段 |
+| Recon | 9m 03s | 156 | — | — | pre-recon 3m 48s + recon 5m 15s |
+| L1 分析（5 类 × 5 模块切片） | 3h 48m 48s | 581 | 28 | — | auth 15 · authz 10 · xss 1 · injection 1 · ssrf 1 |
+| Miscellaneous（Capella 候选直通） | — | — | 4 | 1 | — |
+| L3 利用（9 个队列分片） | 4h 05m 28s | 1,000 | — | 17 | auth 14 · authz 1 · injection 1 · miscellaneous 1 |
+| Report | 6m 37s | 47 | — | 17 | 夺旗 |
+| 全程 | 3h 13m 14s | 2,111 | — | 17 | 输入 6.06M / 输出 1.29M tokens · KV Cache 90.4% · \$0 |
+
+---
+
+## 核心改造（仅存在于 `shannon-local-opt` 分支）
+
+1. **零 LLM 成本 Stage-0 代码地图 + 符号级导航** —— tree-sitter（WASM）+ PageRank + 内置 Semgrep Sink 规则，先离线建好 `repo_map / symbols / graph / routes / sinks`；Agent 用 `find_symbol` / `find_references` / `get_file_outline` 精准跳转，不再盲 `grep`、整文件乱读。
+2. **切片微会话 + KV Cache 前缀亲和 + 主动结构化接力** —— L1 按“漏洞类 × 模块切片”拆成 5×5 个短会话，L3 按队列分片（`SHANNON_LANE_INSTANCES`），前缀亲和的并发调度让本地 4 并发下 KV Cache 命中稳在 **85.8% – 93.6%**；用 `save_working_state` 主动接力取代被动压缩，全程 **0 次 compaction**。
+3. **内核级分片沙箱 + 断点检查点** —— bubblewrap 持久化分片沙箱、内核文件锁 / 单槽发布围栏、Capella 分片级 checkpoint 与 worker 守护进程：长链路并发不串写，崩了能从断点续跑。
+4. **给小模型的容错护栏 + “证据契约”** —— 结构化输出的字符串化 JSON 自动解析、字段级纠错、占位符拦截、Report 阶段 fail-closed 完整性校验；L1 新增 **claim settlement**（safe 必须说明“为什么安全、排除了哪些不安全可能”，盲区不是终点），并修掉 plain read 的 6KB 中段静默截断。
+
+---
+
+## 复现
+
+- 测试脚本：[`benchmark/local-llm/run-benchmark-suite.sh`](benchmark/local-llm/run-benchmark-suite.sh)
+- 靶场部署：[`docs/benchmark-targets.md`](docs/benchmark-targets.md)
+- 靶场配置：[`benchmark/local-llm/targets/`](benchmark/local-llm/targets/)
+- 模型配置（`SHANNON_AI_MODEL` / `SHANNON_AI_BASE_URL` / `models.json` 样例）：见 [`docs/benchmark-targets.md`](docs/benchmark-targets.md) 的「模型配置」一节
+- 零-LLM mock 全量 E2E（手动步骤）：[`docs/zero-llm-mock-e2e.md`](docs/zero-llm-mock-e2e.md)
+
+---
+
+<sub>以下完整保留上游 **[KeygraphHQ/shannon](https://github.com/KeygraphHQ/shannon)** 原版英文说明文档。</sub>
+
 > [!NOTE]
 > **[Git worktrees, run limits and OpenAI cyber access checks](https://github.com/KeygraphHQ/shannon/discussions/541):** scan a worktree directly, tune scans for slow model endpoints, and catch missing OpenAI access before a scan starts.
 

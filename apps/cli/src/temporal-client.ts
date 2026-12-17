@@ -64,12 +64,17 @@ function timestampMs(
   return secNum * 1000 + (ts?.nanos ?? 0) / 1e6;
 }
 
+export type WorkerLiveness = 'alive' | 'missing' | 'starting' | 'unknown';
+
 export interface ScanDescription {
   /** WorkflowExecutionStatusName: RUNNING | COMPLETED | FAILED | CANCELLED | TERMINATED | TIMED_OUT | … */
   readonly status: string;
   readonly startedAt?: number;
   readonly closedAt?: number;
   readonly runningAgents: readonly RunningAgent[];
+  readonly workerStatus?: WorkerLiveness;
+  readonly workerPollerCount?: number;
+  readonly taskQueue?: string;
 }
 
 export type TerminalOutcome =
@@ -217,11 +222,61 @@ export async function listRunningScanWorkflows(): Promise<readonly RunningScanWo
   });
 }
 
+const WORKER_MISSING_GRACE_MS = 30_000;
+// Temporal can retain poller records well after a worker stops polling.
+const POLLER_FRESHNESS_MS = 90_000;
+const PENDING_ACTIVITY_STARTED = 2;
+
+type Poller = { lastAccessTime?: Parameters<typeof timestampMs>[0] };
+export function countRecentPollers(pollers: readonly Poller[], now: number): number | null {
+  let count = 0;
+  let unknown = false;
+  for (const poller of pollers) {
+    const last = timestampMs(poller.lastAccessTime ?? null);
+    if (last === undefined || !Number.isFinite(last)) unknown = true;
+    else if (now - last <= POLLER_FRESHNESS_MS) count += 1;
+  }
+  return !count && unknown ? null : count;
+}
+
+export function classifyWorker(
+  pollers: number | null, startedAt: number | undefined, now: number,
+): WorkerLiveness {
+  if (pollers === null) return 'unknown';
+  if (pollers > 0) return 'alive';
+  if (startedAt === undefined) return 'unknown';
+  return now - startedAt < WORKER_MISSING_GRACE_MS ? 'starting' : 'missing';
+}
+
+async function inspectTaskQueuePollers(client: Client, taskQueue: string): Promise<number | null> {
+  try {
+    return await client.withDeadline(Date.now() + LIFECYCLE_RPC_DEADLINE_MS, async () => {
+      const [wf, act] = await Promise.all([
+        client.workflowService.describeTaskQueue({
+          namespace: NAMESPACE,
+          taskQueue: { name: taskQueue },
+          taskQueueType: 1, // TASK_QUEUE_TYPE_WORKFLOW
+        }),
+        client.workflowService.describeTaskQueue({
+          namespace: NAMESPACE,
+          taskQueue: { name: taskQueue },
+          taskQueueType: 2, // TASK_QUEUE_TYPE_ACTIVITY
+        }),
+      ]);
+      return countRecentPollers([...(wf.pollers ?? []), ...(act.pollers ?? [])], Date.now());
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** Describe a scan: status, timing, and the agents currently running (from pendingActivities). Null if not found. */
 export async function describeScan(workflowId: string): Promise<ScanDescription | null> {
   const client = await getClient();
   try {
-    const desc = await client.workflow.getHandle(workflowId).describe();
+    const desc = await client.withDeadline(Date.now() + LIFECYCLE_RPC_DEADLINE_MS, () =>
+      client.workflow.getHandle(workflowId).describe(),
+    );
 
     const runningAgents: RunningAgent[] = [];
     for (const pending of desc.raw.pendingActivities ?? []) {
@@ -239,7 +294,7 @@ export async function describeScan(workflowId: string): Promise<ScanDescription 
       // NOTE: the proto decoder writes an absent lastFailure as null, not undefined, so a
       // loose check is what distinguishes a healthy attempt from a failed one.
       const lastFailure = pending.lastFailure == null ? undefined : 'This activity attempt failed.';
-      const startedAt = timestampMs(pending.scheduledTime ?? pending.lastStartedTime ?? null);
+      const startedAt = pending.state === PENDING_ACTIVITY_STARTED ? timestampMs(pending.lastStartedTime ?? null) : undefined;
       runningAgents.push({
         agent: progress.key,
         label: progress.label,
@@ -251,11 +306,21 @@ export async function describeScan(workflowId: string): Promise<ScanDescription 
       });
     }
 
+    const startedAt = desc.startTime ? desc.startTime.getTime() : undefined;
+    const taskQueue = desc.taskQueue;
+    const open = desc.status.name === 'RUNNING';
+    const pollers = open && taskQueue ? await inspectTaskQueuePollers(client, taskQueue) : null;
+    const workerStatus = open ? classifyWorker(pollers, startedAt, Date.now()) : undefined;
+    const workerPollerCount = pollers ?? undefined;
+
     return {
       status: desc.status.name,
       runningAgents,
-      ...(desc.startTime ? { startedAt: desc.startTime.getTime() } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
       ...(desc.closeTime ? { closedAt: desc.closeTime.getTime() } : {}),
+      ...(taskQueue !== undefined ? { taskQueue } : {}),
+      ...(workerStatus !== undefined ? { workerStatus } : {}),
+      ...(workerPollerCount !== undefined ? { workerPollerCount } : {}),
     };
   } catch (err) {
     if (err instanceof WorkflowNotFoundError) return null;
@@ -286,7 +351,9 @@ export async function runningActivityTypes(workflowId: string): Promise<readonly
 export async function queryProgress(workflowId: string): Promise<PipelineState | null> {
   const client = await getClient();
   try {
-    return await client.workflow.getHandle(workflowId).query<PipelineState>('getProgress');
+    return await client.withDeadline(Date.now() + LIFECYCLE_RPC_DEADLINE_MS, () =>
+      client.workflow.getHandle(workflowId).query<PipelineState>('getProgress'),
+    );
   } catch {
     // The query needs a live worker; a just-closed scan may have none. Caller falls back to the result.
     return null;
@@ -405,7 +472,9 @@ export async function waitForWorkflowClose(workflowId: string, opts: WatchOption
 export async function getTerminalOutcome(workflowId: string): Promise<TerminalOutcome> {
   const client = await getClient();
   try {
-    const state = (await client.workflow.getHandle(workflowId).result()) as PipelineState;
+    const state = (await client.withDeadline(Date.now() + LIFECYCLE_RPC_DEADLINE_MS, () =>
+      client.workflow.getHandle(workflowId).result(),
+    )) as PipelineState;
     return { kind: 'success', state };
   } catch (err) {
     if (err instanceof WorkflowFailedError) {

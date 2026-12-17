@@ -11,7 +11,14 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import * as p from '@clack/prompts';
 import { ensureDocker, ensureImage, ensureInfra, randomSuffix, spawnWorker } from '../docker.js';
-import { buildEnvFlags, loadEnv, resolveHostPiAuthPath, shouldUsePiAuth, validateCredentials } from '../env.js';
+import {
+  buildEnvFlags,
+  loadEnv,
+  PROMPT_OVERRIDES_ENV,
+  resolveHostPiAuthPath,
+  shouldUsePiAuth,
+  validateCredentials,
+} from '../env.js';
 import { fail, warn } from '../errors.js';
 import { runExpPhp2shell } from '../exp-php2shell/run.js';
 import { prepareWorktreeGitMounts } from '../git-worktree.js';
@@ -41,6 +48,7 @@ import {
   runningActivityTypes,
 } from '../temporal-client.js';
 import { stdoutIsTerminal } from '../tty.js';
+import { classifyDockerInspect, startWorkerSupervisor, type WorkerProbe } from '../worker-supervisor.js';
 import { tailUntilComplete } from './logs.js';
 
 export interface StartArgs {
@@ -72,6 +80,8 @@ const FIXED_CLASSES = ['injection', 'xss', 'auth', 'authz', 'ssrf'] as const;
 interface LaunchState {
   readonly schema_version: typeof LAUNCH_STATE_SCHEMA_VERSION;
   readonly customer_output_path?: string;
+  readonly host_repo_path?: string;
+  readonly host_config_path?: string;
   /** True when the workspace was created by an auth-validation run; such a workspace is not a scan. */
   readonly auth_only?: boolean;
   /** True when the workspace was created by a model-validation run; such a workspace is not a scan. */
@@ -141,12 +151,24 @@ function readLaunchState(filePath: string): LaunchState {
   // Unknown keys mean a newer release wrote this workspace; refuse rather than half-read it.
   const keys = Object.keys(value).sort();
   const keysAreValid = keys.every(
-    (key) => key === 'auth_only' || key === 'model_only' || key === 'customer_output_path' || key === 'schema_version',
+    (key) =>
+      key === 'auth_only' ||
+      key === 'model_only' ||
+      key === 'customer_output_path' ||
+      key === 'host_repo_path' ||
+      key === 'host_config_path' ||
+      key === 'schema_version',
   );
+  const isValidOptionalAbsPath = (candidate: unknown): boolean =>
+    candidate === undefined ||
+    (typeof candidate === 'string' && path.isAbsolute(candidate) && path.resolve(candidate) === candidate);
   const customerPath = value.customer_output_path;
+  const hostRepoPath = value.host_repo_path;
+  const hostConfigPath = value.host_config_path;
   const pathIsValid =
-    customerPath === undefined ||
-    (typeof customerPath === 'string' && path.isAbsolute(customerPath) && path.resolve(customerPath) === customerPath);
+    isValidOptionalAbsPath(customerPath) &&
+    isValidOptionalAbsPath(hostRepoPath) &&
+    isValidOptionalAbsPath(hostConfigPath);
   const authOnly = value.auth_only;
   const authOnlyIsValid = authOnly === undefined || typeof authOnly === 'boolean';
   const modelOnly = value.model_only;
@@ -163,6 +185,8 @@ function readLaunchState(filePath: string): LaunchState {
   return {
     schema_version: LAUNCH_STATE_SCHEMA_VERSION,
     ...(typeof customerPath === 'string' && { customer_output_path: customerPath }),
+    ...(typeof hostRepoPath === 'string' && { host_repo_path: hostRepoPath }),
+    ...(typeof hostConfigPath === 'string' && { host_config_path: hostConfigPath }),
     ...(authOnly === true && { auth_only: true }),
     ...(modelOnly === true && { model_only: true }),
   };
@@ -237,12 +261,17 @@ export function writeLaunchStateAtomically(
   outputDir: string | undefined,
   authOnly: boolean,
   modelOnly: boolean,
+  hostPaths?: { readonly repoPath?: string; readonly configPath?: string },
 ): void {
   const finalPath = path.join(internalPath, LAUNCH_STATE_FILENAME);
   const temporaryPath = path.join(internalPath, `${LAUNCH_STATE_FILENAME}.tmp-${process.pid}-${randomSuffix()}`);
+  const resolvedHostRepo = hostPaths?.repoPath !== undefined ? path.resolve(hostPaths.repoPath) : undefined;
+  const resolvedHostConfig = hostPaths?.configPath !== undefined ? path.resolve(hostPaths.configPath) : undefined;
   const launchState: LaunchState = {
     schema_version: LAUNCH_STATE_SCHEMA_VERSION,
     ...(outputDir !== undefined && { customer_output_path: outputDir }),
+    ...(resolvedHostRepo !== undefined && { host_repo_path: resolvedHostRepo }),
+    ...(resolvedHostConfig !== undefined && { host_config_path: resolvedHostConfig }),
     ...(authOnly && { auth_only: true }),
     ...(modelOnly && { model_only: true }),
   };
@@ -379,7 +408,10 @@ export async function start(args: StartArgs): Promise<void> {
     fs.chmodSync(dirPath, 0o777);
   }
   if (!launchDecision.isResume) {
-    writeLaunchStateAtomically(internalPath, launchDecision.outputDir, args.authOnly, args.validateModel);
+    writeLaunchStateAtomically(internalPath, launchDecision.outputDir, args.authOnly, args.validateModel, {
+      repoPath: repo.hostPath,
+      ...(config !== undefined && { configPath: config.hostPath }),
+    });
   }
 
   // 5. Pre-create overlay mount points (:ro mounts cannot create them).
@@ -396,8 +428,13 @@ export async function start(args: StartArgs): Promise<void> {
     fs.mkdirSync(outputDir, { recursive: true });
   }
 
-  // 7. Resolve prompts and capture the pre-launch resume counter.
+  // 7. Resolve prompts, optional global prompt overrides, and capture the pre-launch resume counter.
   const promptsDir = isLocal() ? path.resolve('apps/worker/prompts') : undefined;
+  const rawOverridesDir =
+    process.env[PROMPT_OVERRIDES_ENV]?.trim() ||
+    (isLocal() ? path.resolve('.shannon-studio', 'prompt-overrides') : undefined);
+  const promptOverridesDir =
+    rawOverridesDir && fs.existsSync(rawOverridesDir) ? path.resolve(rawOverridesDir) : undefined;
   const sessionJson = resolveRunFile(workspacePath, 'session.json');
   const isResume = launchDecision.isResume;
   let initialResumeCount = 0;
@@ -422,8 +459,8 @@ export async function start(args: StartArgs): Promise<void> {
   const startupErrorPath = path.join(internalPath, STARTUP_ERROR_FILENAME);
   fs.rmSync(startupErrorPath, { force: true });
 
-  // 9. Spawn the worker container.
-  const proc = spawnWorker({
+  // 9. Spawn the worker container. The options are kept so the supervisor can re-create it.
+  const workerSpawnOptions: Parameters<typeof spawnWorker>[0] = {
     version: args.version,
     url: args.url,
     repo,
@@ -436,6 +473,7 @@ export async function start(args: StartArgs): Promise<void> {
     ...(config && { config }),
     ...(modelsConfig && { modelsConfig }),
     ...(promptsDir && { promptsDir }),
+    ...(promptOverridesDir && { promptOverridesDir }),
     ...(outputDir && { outputDir }),
     workspace,
     ...(args.pipelineTesting && { pipelineTesting: true }),
@@ -443,7 +481,8 @@ export async function start(args: StartArgs): Promise<void> {
     ...(args.authOnly && { authOnly: true }),
     ...(args.validateModel && { validateModel: true }),
     ...(shouldUsePiAuth() && { piAuthHostPath: resolveHostPiAuthPath() }),
-  });
+  };
+  const proc = spawnWorker(workerSpawnOptions);
 
   // Bail if `docker run -d` itself fails (mount error, image missing, etc.)
   const dockerExitCode = await new Promise<number>((resolve) => {
@@ -508,10 +547,12 @@ export async function start(args: StartArgs): Promise<void> {
       const session = JSON.parse(fs.readFileSync(sessionJson, 'utf-8'));
       const resumeAttempts: { workflowId: string }[] = session.session?.resumeAttempts ?? [];
 
-      // Fresh: session.json appears with originalWorkflowId. Resume: new resumeAttempts entry.
-      const ready = isResume
-        ? resumeAttempts.slice(initialResumeCount).some((attempt) => attempt.workflowId === workflowId)
-        : session.session?.originalWorkflowId === workflowId;
+      // Fresh: session.json appears with originalWorkflowId/activeWorkflowId. Resume: activeWorkflowId or new resumeAttempts entry.
+      const ready =
+        session.session?.activeWorkflowId === workflowId ||
+        (isResume
+          ? resumeAttempts.slice(initialResumeCount).some((attempt) => attempt.workflowId === workflowId)
+          : session.session?.originalWorkflowId === workflowId);
 
       if (ready) {
         started = true;
@@ -546,7 +587,32 @@ export async function start(args: StartArgs): Promise<void> {
         spinner.stop(startedLabel);
         printInfo(args, workspace, repo.hostPath, workspacesDir);
         if (args.follow) {
-          await followScan(workspace, workspacesDir, validationOnly);
+          const supervisor =
+            process.env.SHANNON_WORKER_SUPERVISE === '0'
+              ? undefined
+              : startWorkerSupervisor({
+                  probeWorker: () => probeWorkerContainer(containerName),
+                  // Temporal unreachable is not proof the scan ended, so it keeps supervising.
+                  isWorkflowOpen: async () => {
+                    try {
+                      const lifecycle = await describeWorkflowLifecycle(workflowId);
+                      return lifecycle.kind !== 'terminal' && lifecycle.kind !== 'not-found';
+                    } catch {
+                      return true;
+                    }
+                  },
+                  restartWorker: async () =>
+                    respawnWorker({ ...workerSpawnOptions, attachExisting: true }, containerName),
+                  log: (message, level) => {
+                    if (level === 'info') return;
+                    console.error(`\n  ${message}`);
+                  },
+                });
+          try {
+            await followScan(workspace, workspacesDir, validationOnly);
+          } finally {
+            supervisor?.stop();
+          }
         }
         return;
       }
@@ -718,6 +784,47 @@ function printUnconfirmedScanHint(workspace: string, taskQueue: string, containe
  * That tracks whether the pipeline ran, not whether vulnerabilities were found. On failure the
  * root-cause message is printed so a red CI build says why.
  */
+/** `docker inspect` on the worker container, mapped to a probe result the supervisor understands. */
+function probeWorkerContainer(containerName: string): WorkerProbe {
+  try {
+    const stdout = execFileSync('docker', ['inspect', '-f', '{{.State.Running}}', containerName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return classifyDockerInspect(0, stdout);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    return classifyDockerInspect(typeof status === 'number' ? status : 1, '');
+  }
+}
+
+/**
+ * Re-create the worker container in poll-only attach mode.
+ *
+ * A plain `docker start` is not enough: it re-runs the entrypoint without the attach env, which
+ * makes the worker resume — and a resume terminates the execution it was meant to keep alive.
+ */
+async function respawnWorker(
+  options: Parameters<typeof spawnWorker>[0],
+  containerName: string,
+): Promise<boolean> {
+  try {
+    execFileSync('docker', ['rm', '-f', containerName], { stdio: 'pipe' });
+  } catch {
+    // No leftover container to remove.
+  }
+  try {
+    const proc = spawnWorker(options);
+    const exitCode = await new Promise<number>((resolve) => {
+      proc.once('exit', (code) => resolve(code ?? 1));
+      proc.once('error', () => resolve(1));
+    });
+    return exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
 async function followScan(workspace: string, workspacesDir: string, validationOnly = false): Promise<never> {
   const logFile = resolveRunFile(path.join(workspacesDir, workspace), 'workflow.log');
   const workflowId = resolveWorkflowId(workspace);

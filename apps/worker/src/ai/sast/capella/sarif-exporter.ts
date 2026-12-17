@@ -18,7 +18,7 @@ import {
   type CapellaSarifSeverity,
   validateCapellaSarif,
 } from '../sarif-profile.js';
-import type { AgenticSastOmission, AgenticSastReduction, SarifRef } from '../types.js';
+import type { AgenticSastOmission, AgenticSastReduction, SarifRef, SarifSource } from '../types.js';
 import { atomicPublishBytes, sha256Bytes, stableJson } from './artifacts.js';
 import { SastContractError } from './errors.js';
 import type { CapellaFinding, CapellaSeverity } from './finding-types.js';
@@ -42,6 +42,7 @@ export interface CapellaExportOptions {
   readonly codePathAvoids: readonly string[];
   readonly publishOptions?: AtomicPublishOptions;
   readonly cancellationSignal?: AbortSignal;
+  readonly source?: SarifSource;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -296,9 +297,13 @@ export async function exportCapellaFindings(
   if (excludedCount > 0) {
     warnings.push(`${excludedCount} agentic SAST findings were in paths your config told Shannon to avoid.`);
   }
-  if (validFindings.length > 0 && exported.length === 0) {
+  if (gated.length > 0 && exported.length === 0) {
     warnings.push(
       'Every agentic SAST finding was excluded, so no static-analysis results reached the pentest. Check the avoid rules in your config file.',
+    );
+  } else if (validFindings.length > 0 && gated.length === 0) {
+    warnings.push(
+      'No agentic SAST findings passed the production-viability export gate, so no static-analysis results reached the pentest.',
     );
   }
 
@@ -339,7 +344,10 @@ export async function exportCapellaFindings(
       );
     }
     return {
-      sarif: successful,
+      sarif: {
+        ...successful,
+        ...(options.source !== undefined && successful.source === undefined ? { source: options.source } : {}),
+      },
       findingCount: exported.length,
       // Coverage is 'reduced' only when records were invalid: gate-dropped and
       // operator-excluded findings are normal outcomes, not lost data.
@@ -370,7 +378,11 @@ export async function exportCapellaFindings(
   }
 
   return {
-    sarif: { path: sarifPath, sha256: publishedDigest },
+    sarif: {
+      path: sarifPath,
+      sha256: publishedDigest,
+      ...(options.source !== undefined && { source: options.source }),
+    },
     findingCount: exported.length,
     coverage: invalidCount > 0 ? 'reduced' : 'complete',
     warnings: [...warnings].sort(),

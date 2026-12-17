@@ -36,7 +36,6 @@ import type {
   ReviewValue,
   ThreatModelValue,
 } from '../types.js';
-import { CAPELLA_AUDIT_CONCURRENCY } from '../types.js';
 
 export interface CapellaWorkflowInput {
   readonly repoPath: string;
@@ -49,8 +48,14 @@ export interface CapellaWorkflowInput {
   readonly capellaFormatVersion: string;
   readonly promptSetVersion: string;
   readonly pipelineTestingMode: boolean;
+  readonly globalLlmConcurrency?: number;
   readonly triageWorkers?: number;
   readonly auditWorkers?: number;
+  readonly reviewWorkers?: number;
+  readonly criticWorkers?: number;
+  readonly confirmWorkers?: number;
+  readonly calibrateWorkers?: number;
+  readonly codemapRef?: { readonly dirPath: string; readonly manifestSha256: string };
 }
 
 export interface CapellaActivityInput extends CapellaWorkflowInput {
@@ -279,39 +284,56 @@ function policy(
 }
 
 export const CAPELLA_ACTIVITY_POLICIES = Object.freeze({
-  capellaArchitecture: policy('architecture', 90 * MINUTE_MS, 90 * MINUTE_MS, 5 * MINUTE_MS, 3, 'large'),
-  capellaThreatModel: policy('threat-model', 30 * MINUTE_MS, 30 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
+  capellaArchitecture: policy('architecture', 90 * MINUTE_MS, 180 * MINUTE_MS, 5 * MINUTE_MS, 3, 'large'),
+  capellaThreatModel: policy('threat-model', 30 * MINUTE_MS, 65 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
   capellaPlan: policy('plan', 30 * MINUTE_MS, 90 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
   capellaResearch: policy('research', 4 * HOUR_MS, 5.5 * HOUR_MS, 5 * MINUTE_MS, 2, 'small + medium'),
   capellaDedupe: policy('dedupe', 30 * MINUTE_MS, 45 * MINUTE_MS, 5 * MINUTE_MS, 2, 'small'),
-  capellaReview: policy('review', 2 * HOUR_MS, 2 * HOUR_MS, 5 * MINUTE_MS, 2, 'medium'),
-  capellaCritic: policy('critic', 60 * MINUTE_MS, 60 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
-  capellaConfirm: policy('confirm', 60 * MINUTE_MS, 60 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
-  capellaCalibrate: policy('calibrate', 45 * MINUTE_MS, 45 * MINUTE_MS, 5 * MINUTE_MS, 2, 'small'),
+  capellaReview: policy('review', 2 * HOUR_MS, 3 * HOUR_MS, 5 * MINUTE_MS, 2, 'medium'),
+  capellaCritic: policy('critic', 60 * MINUTE_MS, 125 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
+  capellaConfirm: policy('confirm', 60 * MINUTE_MS, 125 * MINUTE_MS, 5 * MINUTE_MS, 2, 'medium'),
+  capellaCalibrate: policy('calibrate', 45 * MINUTE_MS, 95 * MINUTE_MS, 5 * MINUTE_MS, 2, 'small'),
   // Export runs no model but writes final artifacts; a heartbeat keeps it cancellable mid-run
   // instead of letting a cancelled scan keep materializing SARIF for up to its start-to-close.
-  capellaExport: policy('export', 5 * MINUTE_MS, 10 * MINUTE_MS, MINUTE_MS, 2, 'none'),
+  capellaExport: policy('export', 5 * MINUTE_MS, 15 * MINUTE_MS, MINUTE_MS, 2, 'none'),
 } as const satisfies Readonly<Record<keyof CapellaActivityRegistry, Readonly<CapellaActivityPolicy>>>);
 
-/** Bounds the whole child pipeline, including every stage's retries and backoff. */
-export const CAPELLA_CHILD_WORKFLOW_TIMEOUT_MS = 15 * HOUR_MS;
+const BASE_STAGE_SCHEDULE_TO_CLOSE_SUM_MS = Object.values(CAPELLA_ACTIVITY_POLICIES).reduce(
+  (sum, entry) => sum + entry.scheduleToCloseTimeoutMs,
+  0,
+);
+const CAPELLA_CHILD_WORKFLOW_OVERHEAD_MS = 30 * MINUTE_MS;
+
+/** Bounds the whole child pipeline programmatically from every stage's scheduleToClose + overhead. */
+export const CAPELLA_CHILD_WORKFLOW_TIMEOUT_MS =
+  BASE_STAGE_SCHEDULE_TO_CLOSE_SUM_MS + CAPELLA_CHILD_WORKFLOW_OVERHEAD_MS;
 
 /** Audits are most of research's work, so its time budget scales inversely with the audit pool. */
+// Budget baseline is the UPSTREAM audit concurrency (2), not the local CAPELLA_AUDIT_CONCURRENCY
+// default: budget semantics are decoupled from the throughput default so widening the pool for
+// speed does not also multiply per-audit time budgets (8h→32h at pool 1, child 20.5h→53.5h).
+const RESEARCH_BUDGET_BASELINE_WORKERS = 2;
+
 export function researchBudgetFactor(auditWorkers: number): number {
-  return CAPELLA_AUDIT_CONCURRENCY / auditWorkers;
+  if (!Number.isFinite(auditWorkers) || auditWorkers <= 0) return 1;
+  // Never shrink per-audit research timeout or child workflow timeout below the baseline 1.0 factor
+  // when widening auditWorkers above 2; scaling below 1 would halve the child deadline near stage sum.
+  return Math.max(1, RESEARCH_BUDGET_BASELINE_WORKERS / auditWorkers);
 }
 
 export function scaledResearchPolicy(factor: number): Readonly<CapellaActivityPolicy> {
+  const safeFactor = Number.isFinite(factor) && factor > 0 ? Math.max(1, factor) : 1;
   const base = CAPELLA_ACTIVITY_POLICIES.capellaResearch;
   return Object.freeze({
     ...base,
-    startToCloseTimeoutMs: base.startToCloseTimeoutMs * factor,
-    scheduleToCloseTimeoutMs: base.scheduleToCloseTimeoutMs * factor,
+    startToCloseTimeoutMs: base.startToCloseTimeoutMs * safeFactor,
+    scheduleToCloseTimeoutMs: base.scheduleToCloseTimeoutMs * safeFactor,
   });
 }
 
 /** Extended by research's added budget so the child never cuts research short. */
 export function capellaChildWorkflowTimeoutMs(factor: number): number {
+  const safeFactor = Number.isFinite(factor) && factor > 0 ? Math.max(1, factor) : 1;
   const researchBudgetMs = CAPELLA_ACTIVITY_POLICIES.capellaResearch.scheduleToCloseTimeoutMs;
-  return CAPELLA_CHILD_WORKFLOW_TIMEOUT_MS + (factor - 1) * researchBudgetMs;
+  return CAPELLA_CHILD_WORKFLOW_TIMEOUT_MS + (safeFactor - 1) * researchBudgetMs;
 }

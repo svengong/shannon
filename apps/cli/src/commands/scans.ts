@@ -36,13 +36,13 @@ const FINAL_REPORT_MD_FILENAME = 'Security-Assessment-Report.md';
 
 const DELIVERABLES_SUBDIR = 'deliverables';
 
-/** One scan, running or completed; raw values so the table and --json render from one source. */
+/** One scan, running or settled; raw values so the table and --json render from one source. */
 interface ScanRow {
   readonly workspace: string;
-  readonly state: 'running' | 'completed';
+  readonly state: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
   /** Completion time in ms — sort key and date source. Null while a scan is still running. */
   readonly finishedMs: number | null;
-  /** Wall-clock duration in ms: elapsed-so-far for running, total for completed. Null when unknown. */
+  /** Wall-clock duration in ms: elapsed-so-far for running, total for finished. Null when unknown. */
   readonly durationMs: number | null;
   /** Absolute path to the report file — the link target behind the workspace name. Null while running. */
   readonly report: string | null;
@@ -51,7 +51,7 @@ interface ScanRow {
 /** The --json row shape: raw machine values, one per scan. */
 interface JsonRow {
   readonly workspace: string;
-  readonly state: 'running' | 'completed';
+  readonly state: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
   readonly finishedAt: string | null;
   readonly durationMs: number | null;
   readonly reportPath: string | null;
@@ -96,14 +96,24 @@ function findReport(runDir: string): string | null {
 }
 
 interface SessionData {
-  readonly session: { readonly createdAt?: string; readonly completedAt?: string };
+  readonly session: {
+    readonly createdAt?: string;
+    readonly completedAt?: string;
+    readonly status?: string;
+    readonly activeWorkflowId?: string;
+    readonly lastTerminalWorkflowId?: string | null;
+  };
+  readonly metrics?: {
+    readonly total_duration_ms?: number;
+    readonly runs?: Readonly<Record<string, { readonly status?: string; readonly ended_at?: string; readonly wall_duration_ms?: number }>>;
+  };
 }
 
 /** Read a run's session.json (dual-read across layouts). Missing or unreadable → empty shape. */
 function readSession(runDir: string): SessionData {
   try {
     const parsed = JSON.parse(fs.readFileSync(resolveRunFile(runDir, 'session.json'), 'utf8'));
-    return { session: parsed?.session ?? {} };
+    return { session: parsed?.session ?? {}, ...(parsed?.metrics && { metrics: parsed.metrics }) };
   } catch {
     return { session: {} };
   }
@@ -131,13 +141,28 @@ function collectCompletedScans(workspacesDir: string): ScanRow[] {
       continue;
     }
 
-    const { session } = readSession(runDir);
+    const { session, metrics } = readSession(runDir);
+    const activeWf = session.activeWorkflowId;
+    const activeRunStatus = activeWf ? metrics?.runs?.[activeWf]?.status : undefined;
+    const rawState = activeRunStatus ?? (session.lastTerminalWorkflowId && activeWf && session.lastTerminalWorkflowId !== activeWf ? 'in-progress' : session.status);
+    const state: ScanRow['state'] =
+      rawState === 'partial' || rawState === 'failed' || rawState === 'cancelled'
+        ? rawState
+        : rawState === 'in-progress'
+          ? 'running'
+          : 'completed';
     const completedMs = Date.parse(session.completedAt ?? '');
     const createdMs = Date.parse(session.createdAt ?? '');
-    const finishedMs = Number.isNaN(completedMs) ? fs.statSync(reportPath).mtimeMs : completedMs;
-    const durationMs = Number.isNaN(completedMs) || Number.isNaN(createdMs) ? null : completedMs - createdMs;
+    const finishedMs =
+      state === 'running' ? null : Number.isNaN(completedMs) ? fs.statSync(reportPath).mtimeMs : completedMs;
+    const durationMs =
+      typeof metrics?.total_duration_ms === 'number' && metrics.total_duration_ms > 0
+        ? metrics.total_duration_ms
+        : Number.isNaN(completedMs) || Number.isNaN(createdMs)
+          ? null
+          : completedMs - createdMs;
 
-    rows.push({ workspace: entry.name, state: 'completed', finishedMs, durationMs, report: reportPath });
+    rows.push({ workspace: entry.name, state, finishedMs, durationMs, report: reportPath });
   }
   return rows;
 }
@@ -178,7 +203,7 @@ function printTable(workspacesDir: string, rows: readonly ScanRow[]): void {
   const linkable = stdoutIsTerminal();
 
   const table = rows.map((row) => ({
-    state: row.state === 'running' ? 'RUNNING' : 'COMPLETED',
+    state: row.state.toUpperCase(),
     finished: row.finishedMs === null ? '—' : new Date(row.finishedMs).toISOString().slice(0, 10),
     duration: row.durationMs === null ? '—' : formatDuration(row.durationMs),
     workspace: row.workspace,

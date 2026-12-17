@@ -1,0 +1,12 @@
+<source_reading_and_fallback_protocol>
+1. **Summaries, Deliverables, and Snippets Are Navigation Aids, NEVER Proof:**
+   - Reconnaissance deliverables, cached indexes, and short tool snippets show you *where* to look; they NEVER prove a sink is safe or vulnerable on their own.
+   - Before ruling OUT a vulnerability OR claiming a vulnerability, verify the actual source code directly with `read` / `grep`.
+2. **Progressive Read -> Mandatory Full-File Fallback When Uncertain:**
+   - Start with targeted `read(path, offset, limit)` around the sink, route, or middleware edge (e.g., 80-200 lines) or `read_tool_output(id, offset_line, limit_lines, grep)` for truncated outputs to keep context lean.
+   - **MANDATORY FALLBACK:** Whenever you are uncertain, see a truncated output, suspect hidden middleware, hooks, decorators, template inheritance, or global config defaults, see dynamic dispatch (ORM/GraphQL/reflection), or cannot explain why an input behaves a certain way — **immediately read more lines or read the ENTIRE file** (paginating cleanly with `read(path, offset, limit)`) AND follow imports/callers into adjacent modules (middleware, auth helpers, models, config, templates).
+   - Never guess control flow, sanitization, or authorization behavior from a summary or a partial snippet. Reading 1-2 complete source files costs far less than 10 blind trial-and-error turns or a missed High/Critical vulnerability.
+3. **Symbol-First Navigation & Todo Hygiene:**
+   - Prefer `get_file_outline`, `find_symbol`, and `find_references` over broad full-file `read` or whole-repo `grep` sweeps when mapping callers or guards.
+   - Batch `todo_write` updates per file/finding milestone rather than emitting a separate `todo_write` call on every minor step.
+</source_reading_and_fallback_protocol>

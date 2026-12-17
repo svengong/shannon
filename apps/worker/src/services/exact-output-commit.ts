@@ -6,13 +6,15 @@
 
 /** Generic exact-path, lost-acknowledgement-safe file publication over a deliverables Git repo. */
 
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { ActivityLogger } from '../types/activity-logger.js';
+import { atomicRemove, atomicWrite } from '../utils/file-io.js';
+import { WorkspaceLockLostError } from '../utils/workspace-lock.js';
 import {
   commitExactPaths,
+  ExactPathCommitMismatchError,
   executeGitCommandWithRetry,
   getGitCommitHash,
   pathsChangedInCommit,
@@ -93,17 +95,6 @@ async function rejectSymlinks(dir: string, relPaths: readonly string[]): Promise
   }
 }
 
-async function atomicWriteUnique(absolutePath: string, contents: string): Promise<void> {
-  const temporaryPath = `${absolutePath}.tmp-${randomUUID()}`;
-  try {
-    await writeFile(temporaryPath, contents, { flag: 'wx' });
-    await rename(temporaryPath, absolutePath);
-  } catch (error) {
-    await unlink(temporaryPath).catch(() => undefined);
-    throw error;
-  }
-}
-
 async function executeExactGitCommand(
   args: string[],
   dir: string,
@@ -112,6 +103,7 @@ async function executeExactGitCommand(
   try {
     return await executeGitCommandWithRetry(args, dir, description);
   } catch (error) {
+    if (error instanceof WorkspaceLockLostError) throw error;
     throw new Error(`Exact-output Git step failed: ${description}`, { cause: error });
   }
 }
@@ -149,9 +141,7 @@ async function repairExactPathsFromHead(dir: string, relPaths: readonly string[]
     }
   }
   for (const relPath of absentPaths) {
-    await unlink(path.join(dir, relPath)).catch((error: unknown) => {
-      if (!isErrno(error, 'ENOENT')) throw error;
-    });
+    await atomicRemove(path.join(dir, relPath), { force: true });
   }
 }
 
@@ -297,16 +287,22 @@ export async function writeAndCommitExactFiles(
       for (const file of files) {
         const absolutePath = path.join(dir, file.relPath);
         if (file.contents === null) {
-          await unlink(absolutePath).catch((error: unknown) => {
-            if (!isErrno(error, 'ENOENT')) throw error;
-          });
+          await atomicRemove(absolutePath, { force: true });
         } else {
-          await atomicWriteUnique(absolutePath, file.contents);
+          await atomicWrite(absolutePath, file.contents);
         }
       }
-      const committed = files.some((file) => file.contents === null)
-        ? await commitExactFilesWithTemporaryIndex(dir, files, expectedChangedPaths, message, logger)
-        : await commitExactPaths(dir, relPaths, message, logger);
+      let committed: { commitHash: string; changedPaths: string[] };
+      try {
+        committed = files.some((file) => file.contents === null)
+          ? await commitExactFilesWithTemporaryIndex(dir, files, expectedChangedPaths, message, logger)
+          : await commitExactPaths(dir, relPaths, message, logger, expectedChangedPaths);
+      } catch (commitError) {
+        if (commitError instanceof ExactPathCommitMismatchError) {
+          throw new RenumberError('key-set-divergence', false, { checkCode: 'changed-path-set-mismatch' });
+        }
+        throw commitError;
+      }
       if (!samePathSet(committed.changedPaths, expectedChangedPaths)) {
         throw new RenumberError('key-set-divergence', false, { checkCode: 'changed-path-set-mismatch' });
       }
@@ -325,6 +321,7 @@ export async function writeAndCommitExactFiles(
       }
       return { ...committed, alreadyCommitted: false };
     } catch (error) {
+      if (error instanceof WorkspaceLockLostError) throw error;
       await repairExactPathsFromHead(dir, relPaths).catch((cleanupError: unknown) => {
         logger.error('Exact-output rollback failed', {
           error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),

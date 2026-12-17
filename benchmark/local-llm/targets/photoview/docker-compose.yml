@@ -1,0 +1,27 @@
+# Photoview 2.4.0 — deliberately vulnerable target for Shannon validation.
+# Trimmed from the upstream "docker-compose example/docker-compose.example.yml":
+#   * sqlite instead of MariaDB (one container, no healthcheck wait)
+#   * dropped /etc/timezone + /etc/localtime mounts (macOS has no /etc/timezone)
+#   * dropped watchtower
+services:
+  photoview:
+    image: viktorstrate/photoview:2.4.0
+    hostname: photoview
+    container_name: photoview-demo
+    restart: always
+    stop_grace_period: 10s
+    ports:
+      - "4800:80"
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+    environment:
+      PHOTOVIEW_DATABASE_DRIVER: sqlite
+      PHOTOVIEW_SQLITE_PATH: /home/photoview/database/photoview.db
+      PHOTOVIEW_LISTEN_IP: "photoview"
+      PHOTOVIEW_DISABLE_FACE_RECOGNITION: "1"
+      PHOTOVIEW_DISABLE_RAW_PROCESSING: "1"
+      PHOTOVIEW_DISABLE_VIDEO_ENCODING: "1"
+    volumes:
+      - "./data:/home/photoview/database"
+      - "./media:/photos:ro"

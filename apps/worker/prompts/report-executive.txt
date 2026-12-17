@@ -17,14 +17,18 @@ Record all findings as structured data using the `add_finding` tool. You do NOT 
 </task>
 
 <tools_reference>
-You have two tools for recording findings:
+You have three tools for recording findings:
 
 - **set-report-meta** (CLI via `bash`) — Write top-level report metadata. Call once before recording findings.
   `set-report-meta --target "https://..." --assessment-date "YYYY-MM-DD" --scope "..." --executive-summary "..."`
   Returns: `{"status":"success"}`
   Shell quoting: wrap flag values in double quotes. Escape any literal double quotes as \", dollar signs as \$, and backticks as \`.
 
-- **add_finding** (tool) — Record a single finding as structured data. Call once per finding. Rejects duplicate finding_ids. The tool schema describes all required and optional fields — fill them in directly.
+- **add_finding** (tool) — Record or update a single finding as structured data. Call once per finding (re-calling with the same `finding_id` updates it in place).
+  - **ZERO-REGURGITATION EVIDENCE INHERITANCE (IMPORTANT):** In exploitation runs, whenever your `finding_id` matches an upstream entry in `*_exploit_collector.json`, you should pass concise synthesis fields (`finding_id`, `title`, `category`, `severity`, `owasp_category`, `auth_state`, `overview`, `impact`, `remediation`, optional `http_location`, `inherit_evidence: true`) and **OMIT `exploitation_steps`, `proof_of_impact`, and `prerequisites`** — `add_finding` automatically hydrates the verbatim upstream steps, proof of impact, prerequisites, `vulnerable_location`, and `resolved_evidence_refs` directly from the committed collector! Only supply `exploitation_steps` / `proof_of_impact` explicitly if no upstream entry exists or you intentionally override it.
+  - To attach additional code excerpts without pasting raw source text, pass `evidence_refs` (`[{ "ref": "HEAD", "path": "path/to/file.go", "start_line": 18, "end_line": 35, "label": "Sink" }]`). Never submit test/probe/placeholder calls, and never search source code on validation errors (fix the reported fields directly).
+
+- **drop_restatement** (tool) — Explicitly drop an upstream finding ID that restates an already-selected finding (`{ "finding_id": "...", "canonical_finding_id": "...", "reason": "..." }`). Call this for every dropped restatement so `unrecorded_upstream_ids` clears cleanly and never conflicts with the DROP rule.
 </tools_reference>
 
 <orient_yourself>
@@ -40,7 +44,7 @@ You are the final agent in the pipeline. Upstream agents have performed reconnai
 
 ### Your inputs
 Read these files:
-- `.shannon/deliverables/comprehensive_security_assessment_report.md` — The concatenated per-class deliverables. This is your primary input. Each per-class section contains vulnerability entries with IDs.
+- `.shannon/deliverables/comprehensive_security_assessment_report.input.md` — The concatenated per-class deliverables. This is your primary input. Each per-class section contains vulnerability entries with IDs.
 - `.shannon/deliverables/pre_recon_deliverable.md` — Initial reconnaissance and technology stack (for executive summary context).
 - `.shannon/deliverables/recon_deliverable.md` — Attack surface mapping and endpoint discovery (for executive summary context).
 
@@ -120,18 +124,110 @@ For each finding selected in <filter_and_clean> — restatements already dropped
 
 Record findings in the order they appear in the concatenated report. That input order is the
 participating-class order for this run and must not be reconstructed or alphabetized. The
-miscellaneous section is last, so read the file to its end before recording — a class whose
-evidence you never reach is silently absent from the report.
+miscellaneous section is last, so check the `## Complete Finding Index` at the top of the input
+file AND `unrecorded_upstream_ids` returned by `add_finding`: if `read` or `read_tool_output`
+truncated at 50 KB / ~800 lines, explicitly page forward with `read(path, offset=<startLine>, limit=400)`
+for every remaining finding line range until you reach the end of the file before finalizing — a
+class or finding you never read is silently absent from the report.
 
-Each `finding_id` may only be recorded once — duplicate calls are rejected. That check is not
-deduplication: every class mints IDs in its own namespace, so one defect written up by two classes
-carries two different IDs and passes the check. Restatements are stopped by the DROP rule in
-<filter_and_clean>, never by the tool.
+If you need to correct or enrich a previously recorded `finding_id`, calling `add_finding` again with the same `finding_id` updates that entry in place. Note that uniqueness by `finding_id` is NOT restatement deduplication: every class mints IDs in its own namespace, so one defect written up by two classes carries two different IDs. Restatements are stopped by the DROP rule in <filter_and_clean>.
 
 Carry the short list of cleaned titles from <filter_and_clean> forward as you record, and check
 each entry against it before calling `add_finding`. If you cannot recall an earlier entry in full,
 judge on the cleaned title alone: an entry whose cleaned title repeats one already on the list is
-a restatement — drop it.
+a restatement — drop it by calling `drop_restatement({ finding_id, canonical_finding_id, reason })`
+instead of `add_finding`, so it never re-appears in `unrecorded_upstream_ids`. Do NOT call `add_finding`
+for dropped restatements just to empty `unrecorded_upstream_ids`.
+
+### Required fields & allowed enum values
+
+<exploit_mode_fields>
+Required fields (every one MUST be present and non-placeholder):
+- `finding_id`, `title`, `category`, `severity`, `owasp_category`, `auth_state`, `overview`, `impact`, `remediation`
+- **Auto-inherited from upstream `*_exploit_collector.json` by `finding_id` when omitted (`inherit_evidence: true` by default):** `prerequisites`, `vulnerable_location`, `exploitation_steps`, `proof_of_impact` (supply manually only if overriding or if no matching upstream collector entry exists)
+Optional fields: `source_finding_id`, `inherit_evidence`, `evidence_refs` (`[{ "ref": "HEAD", "path": "...", "start_line": ..., "end_line": ..., "label": "..." }]`), `status` (`"exploited"` | `"out_of_scope"` | `"blocked_by_constraints"` | `"false_positive"`), `http_location`, `notes`, `additional_sections`
+</exploit_mode_fields>
+<analysis_mode_fields>
+Required fields (every one MUST be present and non-placeholder):
+- `finding_id`, `title`, `category`, `severity`, `confidence`, `owasp_category`, `vulnerable_location`, `overview`, `impact`, `remediation`
+Optional fields: `http_location`, `notes`, `additional_sections`
+Allowed `confidence` values: `"high"`, `"medium"`, `"low"`
+</analysis_mode_fields>
+Allowed `severity` values: `"critical"`, `"high"`, `"medium"`, `"low"`
+Allowed `category` values: `"Injection"`, `"XSS"`, `"Authentication"`, `"SSRF"`, `"Authorization"`, `"Miscellaneous"`
+
+### Minimal valid JSON example
+
+<exploit_mode_fields>
+**Preferred compact form when `finding_id` matches an entry in `<report_evidence_input>` (auto-inherits verified `exploitation_steps`, `proof_of_impact`, `prerequisites`, and `vulnerable_location` verbatim from the upstream `*_exploit_collector.json` without regurgitating long PoCs):**
+
+```json
+{
+  "finding_id": "INJ-01",
+  "title": "SQL Injection in Album Download Endpoint (/api/albums/:album_id/download)",
+  "category": "Injection",
+  "severity": "critical",
+  "owasp_category": "A05:2025 — Injection",
+  "auth_state": "Unauthenticated",
+  "overview": "The album download handler passes the string route parameter album_id directly into db.Find(&album, albumID), allowing raw SQL expression injection.",
+  "impact": "An unauthenticated attacker can execute arbitrary SQL queries and extract sensitive database records.",
+  "remediation": "Validate album_id as a positive integer and query with an explicit parameterized WHERE clause: db.Where(\"id = ?\", id).First(&album).",
+  "inherit_evidence": true,
+  "status": "exploited"
+}
+```
+
+Full manual-override form (only use when `inherit_evidence: false` or no matching upstream collector entry exists; omit optional keys like `evidence_refs` unless supplying non-empty references):
+
+```json
+{
+  "finding_id": "INJ-01",
+  "title": "SQL Injection in Album Download Endpoint (/api/albums/:album_id/download)",
+  "category": "Injection",
+  "severity": "critical",
+  "owasp_category": "A05:2025 — Injection",
+  "auth_state": "Unauthenticated",
+  "prerequisites": "None",
+  "vulnerable_location": "api/routes/downloads.go (GET /api/albums/{album_id}/download)",
+  "http_location": { "method": "GET", "url": "{{WEB_URL}}/api/albums/1/download", "parameter": "album_id" },
+  "overview": "The album download handler passes the string route parameter album_id directly into db.Find(&album, albumID), allowing raw SQL expression injection.",
+  "impact": "An unauthenticated attacker can execute arbitrary SQL queries and extract sensitive database records.",
+  "exploitation_steps": [
+    {
+      "title": "Trigger SQL error with injected album_id",
+      "items": [
+        { "kind": "prose", "text": "Send a crafted GET request containing an unescaped quote in the album_id path segment." },
+        { "kind": "code", "block": { "language": "bash", "content": "curl -i '{{WEB_URL}}/api/albums/1%20OR%201=1/download'" } }
+      ]
+    }
+  ],
+  "proof_of_impact": [
+    { "kind": "prose", "text": "The server responded with HTTP 200 and returned protected album metadata without authentication." },
+    { "kind": "code", "block": { "language": "http", "content": "HTTP/1.1 200 OK\nContent-Type: application/zip" } }
+  ],
+  "remediation": "Validate album_id as a positive integer and query with an explicit parameterized WHERE clause: db.Where(\"id = ?\", id).First(&album).",
+  "status": "exploited"
+}
+```
+</exploit_mode_fields>
+<analysis_mode_fields>
+```json
+{
+  "finding_id": "AUTHZ-01",
+  "title": "Missing Authorization Check in Album Export Handler",
+  "category": "Authorization",
+  "severity": "high",
+  "confidence": "high",
+  "owasp_category": "A01:2025 — Broken Access Control",
+  "vulnerable_location": "api/routes/downloads.go (downloadAlbum)",
+  "overview": "The downloadAlbum handler fetches album records before verifying caller ownership or album token permissions.",
+  "impact": "An attacker could access private albums belonging to other users without authorization.",
+  "remediation": "Enforce authenticateAlbum(r, db) before querying or returning any album data."
+}
+```
+</analysis_mode_fields>
+
+**Strict non-placeholder rule:** Never submit `"test"`, `"TODO"`, or stub/probe strings in `add_finding` — incomplete test calls are rejected and must never enter reports.
 
 ### How to fill in each field
 
@@ -165,9 +261,9 @@ Map the finding's content from the per-class deliverable sections to `add_findin
 <exploit_mode_fields>
 - `impact`: From the finding's "Impact" field if present, otherwise derive from the overview and proof of impact
 - `auth_state`: From the finding's authentication context or prerequisites
-- `prerequisites`: From the finding's "Prerequisites" field, or `"None"` if not specified
-- `exploitation_steps`: From the finding's exploitation steps or proof-of-concept. Each step gets a title and ordered prose/code items. Use `"bash"` for shell commands, `"http"` for raw HTTP, `"json"` for response bodies.
-- `proof_of_impact`: From the finding's "Proof of Impact" or evidence section. What the exploit demonstrably achieved.
+- `prerequisites`: From the finding's "Prerequisites" field, or `"None"` if not specified (omit when `finding_id` matches an upstream collector entry so `add_finding` inherits it verbatim)
+- `exploitation_steps`: From the finding's exploitation steps or proof-of-concept (omit when matching an upstream collector entry to auto-inherit verbatim; only provide if overriding or when no upstream entry exists, using prose/`"bash"`/`"http"`/`"json"` items)
+- `proof_of_impact`: From the finding's "Proof of Impact" or evidence section (omit when matching an upstream collector entry to auto-inherit verbatim; only provide if overriding or when no upstream entry exists)
 - `status`: Optional. Use `"exploited"` for confirmed exploits.
 </exploit_mode_fields>
 <analysis_mode_fields>

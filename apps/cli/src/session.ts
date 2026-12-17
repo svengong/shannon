@@ -14,13 +14,18 @@ import path from 'node:path';
 import { getWorkspacesDir } from './home.js';
 import { resolveRunFile } from './paths.js';
 
-/** Latest workflow id recorded for a workspace: last resume attempt, else the original. */
+/** Authoritative active workflow id recorded for a workspace: activeWorkflowId, else last resume, else original. */
 export function resolveWorkflowId(workspace: string): string | undefined {
   const sessionPath = resolveRunFile(path.join(getWorkspacesDir(), workspace), 'session.json');
   try {
     const session = JSON.parse(fs.readFileSync(sessionPath, 'utf-8'));
     const resumeAttempts: { workflowId?: string }[] = session.session?.resumeAttempts ?? [];
-    return resumeAttempts.at(-1)?.workflowId ?? session.session?.originalWorkflowId ?? undefined;
+    return (
+      session.session?.activeWorkflowId ??
+      resumeAttempts.at(-1)?.workflowId ??
+      session.session?.originalWorkflowId ??
+      undefined
+    );
   } catch {
     return undefined;
   }

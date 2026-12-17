@@ -8,7 +8,7 @@
 
 import type { QueueCodeLocation } from '../ai/queue-schemas.js';
 import type { SastSourceLocation } from '../ai/reconciliation/contracts.js';
-import type { AddFindingInput } from '../collectors/finding-collector.js';
+import type { AddFindingInput, CodeLocation } from '../collectors/finding-collector.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
 import { ALL_VULN_CLASSES } from '../types/config.js';
 import { ErrorCode } from '../types/errors.js';
@@ -158,7 +158,53 @@ async function loadQueueLocations(
   return { stable: stableLocations, current: currentLocations };
 }
 
-/** Attach the two independent location fields without consulting exploit-inspection locations. */
+function mergeCodeLocations(
+  queueLocations: readonly QueueCodeLocation[] | undefined,
+  findingLocations: readonly CodeLocation[] | undefined,
+): CodeLocation[] | undefined {
+  const byKey = new Map<string, CodeLocation>();
+  const concreteRoles = new Set<string>();
+  const all = [...(queueLocations ?? []), ...(findingLocations ?? [])];
+  for (const loc of all) {
+    if (loc.start_line !== undefined && loc.start_line !== null) {
+      concreteRoles.add(`${loc.file}:${loc.role}`);
+    }
+  }
+  for (const loc of all) {
+    if ((loc.start_line === undefined || loc.start_line === null) && concreteRoles.has(`${loc.file}:${loc.role}`)) {
+      continue;
+    }
+    const key = `${loc.file}:${loc.start_line ?? ''}:${loc.role}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...loc });
+      continue;
+    }
+    const existingEnd = existing.end_line ?? null;
+    const nextEnd = loc.end_line ?? null;
+    const mergedEnd =
+      existingEnd !== null && nextEnd !== null
+        ? Math.max(existingEnd, nextEnd)
+        : (nextEnd ?? existingEnd ?? undefined);
+    const mergedSymbol =
+      typeof existing.symbol === 'string' && existing.symbol.trim()
+        ? existing.symbol
+        : typeof loc.symbol === 'string' && loc.symbol.trim()
+          ? loc.symbol
+          : existing.symbol;
+    byKey.set(key, {
+      file: existing.file,
+      ...(existing.start_line !== undefined && { start_line: existing.start_line }),
+      ...(mergedEnd !== undefined && { end_line: mergedEnd }),
+      role: existing.role,
+      ...(mergedSymbol !== undefined && { symbol: mergedSymbol }),
+    });
+  }
+  const combined = [...byKey.values()];
+  return combined.length > 0 ? combined : undefined;
+}
+
+/** Attach the two independent location fields, preserving finding-derived evidence locations. */
 export async function attachQueueCodeLocations(
   findings: readonly AddFindingInput[],
   deliverablesPath: string,
@@ -175,12 +221,13 @@ export async function attachQueueCodeLocations(
     const locations = byReference.current.get(finding.finding_id) ?? byReference.stable.get(finding.finding_id);
     if (locations?.codeLocations !== undefined) analysisMatches++;
     if (locations?.sastSourceLocation !== undefined) sastMatches++;
+    const mergedCodeLocations = mergeCodeLocations(locations?.codeLocations, finding.code_locations);
     // The queue is the sole authority for sast_source_location: strip any value the finding
     // carries so it is present iff Capella committed one, never a report-agent fabrication.
     const { sast_source_location: _dropped, ...withoutSast } = finding;
     return {
       ...withoutSast,
-      ...(locations?.codeLocations !== undefined && { code_locations: locations.codeLocations }),
+      ...(mergedCodeLocations !== undefined && { code_locations: mergedCodeLocations }),
       ...(locations?.sastSourceLocation !== undefined && { sast_source_location: locations.sastSourceLocation }),
     };
   });

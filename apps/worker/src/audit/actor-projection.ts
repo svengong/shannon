@@ -13,16 +13,27 @@
 
 import path from 'node:path';
 import { isCapellaStage } from '../ai/sast/types.js';
+import type { LaneInstance } from '../types/lane-instance.js';
+import { agentScopeLabel, agentScopeSlug } from './agent-scope.js';
 import { containsControlCharacter, isLoggableAgentName, type LoggableAgentName } from './safe-fields.js';
 
 /**
  * The actor a trace line is attributed to, rendered as its `[...]` prefix: a top-level agent, a
  * delegated subagent under its parent, or an Agentic SAST stage that may name one of its concurrent
  * sessions.
+ *
+ * `instance` marks WHICH execution of a role produced the line. It is absent for every unsharded
+ * agent, and present for a lane instance, whose label becomes `role#N` and whose per-agent file is
+ * its own — two concurrent executions of one role must not interleave in one file.
  */
 export type TraceActor =
-  | { readonly kind: 'agent'; readonly agent: LoggableAgentName }
-  | { readonly kind: 'child'; readonly parent: LoggableAgentName; readonly child: string }
+  | { readonly kind: 'agent'; readonly agent: LoggableAgentName; readonly instance?: LaneInstance }
+  | {
+      readonly kind: 'child';
+      readonly parent: LoggableAgentName;
+      readonly child: string;
+      readonly instance?: LaneInstance;
+    }
   | { readonly kind: 'sast'; readonly stage: string; readonly session?: string };
 
 /**
@@ -50,12 +61,17 @@ export function safeAgentFileSlug(value: string): string | undefined {
 /** Render an actor's `[...]` prefix content, or `undefined` when any structural part is unsafe. */
 export function formatActor(actor: TraceActor): string | undefined {
   if (actor.kind === 'agent') {
-    return isLoggableAgentName(actor.agent) ? actor.agent : undefined;
+    if (!isLoggableAgentName(actor.agent)) return undefined;
+    return agentScopeLabel({ role: actor.agent, ...(actor.instance !== undefined && { instance: actor.instance }) });
   }
   if (actor.kind === 'child') {
     if (!isLoggableAgentName(actor.parent)) return undefined;
+    const parent = agentScopeLabel({
+      role: actor.parent,
+      ...(actor.instance !== undefined && { instance: actor.instance }),
+    });
     const child = safeIdentityLabel(actor.child);
-    return child !== undefined ? `${actor.parent} > ${child}` : undefined;
+    return child !== undefined ? `${parent} > ${child}` : undefined;
   }
   if (!isCapellaStage(actor.stage)) return undefined;
   const base = `agentic-sast > ${actor.stage}`;
@@ -68,12 +84,27 @@ export function formatActor(actor: TraceActor): string | undefined {
 /**
  * The stem of the per-agent file this actor's lines belong to, or `undefined` when none is safe.
  * The stem is gated on the actor's closed field first (a known agent name or Capella stage), then
- * re-checked for path safety, so an unknown name never spawns a stray file.
+ * re-checked for path safety, so an unknown name never spawns a stray file. An instance gets its own
+ * stem, so concurrent executions of one role never share a file.
  */
 export function agentFileSlug(actor: TraceActor): string | undefined {
-  if (actor.kind === 'agent') return isLoggableAgentName(actor.agent) ? safeAgentFileSlug(actor.agent) : undefined;
+  if (actor.kind === 'agent') {
+    if (!isLoggableAgentName(actor.agent)) return undefined;
+    const slug = agentScopeSlug({
+      role: actor.agent,
+      ...(actor.instance !== undefined && { instance: actor.instance }),
+    });
+    return slug !== undefined ? safeAgentFileSlug(slug) : undefined;
+  }
   // A delegated subagent folds into its parent's file to keep the delegation narrative intact.
-  if (actor.kind === 'child') return isLoggableAgentName(actor.parent) ? safeAgentFileSlug(actor.parent) : undefined;
+  if (actor.kind === 'child') {
+    if (!isLoggableAgentName(actor.parent)) return undefined;
+    const slug = agentScopeSlug({
+      role: actor.parent,
+      ...(actor.instance !== undefined && { instance: actor.instance }),
+    });
+    return slug !== undefined ? safeAgentFileSlug(slug) : undefined;
+  }
   return isCapellaStage(actor.stage) ? safeAgentFileSlug(`agentic-sast-${actor.stage}`) : undefined;
 }
 

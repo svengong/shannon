@@ -29,6 +29,8 @@ import { deliverablesDir } from '../paths.js';
 import type { ActivityLogger } from '../types/activity-logger.js';
 import { ALL_VULN_CLASSES } from '../types/config.js';
 import type { ReconciliationClass } from '../types/reconciliation.js';
+import { atomicWrite } from '../utils/file-io.js';
+import { WorkspaceLockLostError } from '../utils/workspace-lock.js';
 
 const DISCLAIMER = [
   '> Exploitation phase was not run for this assessment. Each entry documents a',
@@ -283,9 +285,10 @@ export async function renderFindingsFromQueues(
       const doc = parseQueueDocument(await fs.readJson(queuePath));
       const entries = doc.vulnerabilities;
       const markdown = renderClassFile(config, entries);
-      await fs.writeFile(findingsPath, markdown);
+      await atomicWrite(findingsPath, markdown);
       logger.info(`${config.heading}: rendered ${entries.length} finding(s) to ${config.findingsFile}`);
     } catch (error) {
+      if (error instanceof WorkspaceLockLostError) throw error;
       // One class's render failure does not abort the others. The failed class is returned so
       // the report can mark it not_assessed rather than presenting it as a clean result.
       const err = error as Error;

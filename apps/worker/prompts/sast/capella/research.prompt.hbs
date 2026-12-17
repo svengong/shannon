@@ -18,26 +18,30 @@ The repository under audit is the current working directory.
 Perform a thorough memory-safety, logical-correctness, and robustness review of
 the targeted codebase.
 
+### Explicit Out-of-Scope Exclusions
+Skip without reporting:
+- Non-production test files, fixtures, mock data, documentation, or build assets.
+- Purely stylistic/lint issues or theoretical defense-in-depth notes lacking a reachable untrusted input path.
+
 Execute the research stage as follows:
 
 1. **Load Context:** You are assigned an investigation with a set of
-   `target_files`, a `question`, and a `"kb_references"` array. Explicitly read
-   the referenced KB Markdown files (e.g., `entities/auth.md`) to gain compounded
-   context before you begin auditing the `target_files`.
+   `target_files`, a `question`, and a `"kb_references"` array. Use the
+   host-embedded KB index, `<shannon_codemap>` (if provided), and referenced KB
+   JSON supplied in your assignment directly (do not search for KB Markdown files
+   on disk).
 
-2. **Exhaustive Interface and Call-Site Reviewing:** If a target source file
-   defines public or API functions (such as numeric parsers, decoders, encoders,
-   or converters) that document explicit size constraints or safety requirements
-   (e.g., expecting callers to allocate buffers of a certain size):
+2. **Interface and Call-Site Reviewing (AST-First):** If a target source file
+   defines security-critical boundaries or public APIs (authentication guards,
+   query builders, path resolvers, parsers/converters):
 
-   - Run a repo-wide grep for the function name to build the exhaustive set of
-     candidate call-sites — this is the mandatory floor.
-   - Search the codebase to find and review all call-sites of these functions
-     across the entire repository to ensure the safety contracts are respected
-     globally.
-   - Read the calling files and verify if every call-site strictly adheres to
-     input constraints, properly manages bounds, and checks sizes.
-   - Flag any discrepancies as contract alignment bugs or missing checks.
+   - First inspect `<shannon_codemap>` and call `get_file_outline` /
+     `find_references` to locate definitions and cross-file callers quickly.
+   - Reserve exhaustive repo-wide text `grep` sweeps for low-level memory-unsafe
+     C/C++ buffer-size contracts or languages where `get_file_outline` returns
+     `unsupported_language`.
+   - Read the calling files and verify if callers strictly respect preconditions
+     and sanitization/authorization invariants.
 
 3. **Unconstrained / Exploratory Investigations:** If your investigation's
    `question` explicitly asks for an unconstrained sweep, adversarial audit, or
@@ -45,12 +49,10 @@ Execute the research stage as follows:
 
    - Ignore existing assumptions of safety and documented trust boundaries in
      `THREAT_MODEL.md`.
-   - Treat all inputs and boundaries as untrusted and potentially malformed.
-   - Analyze implementation from scratch with full freedom and autonomy.
-   - If it is a random exploration/digging task with minimal instructions, focus
-     on mapping the behavior of the target files, identifying key entry points,
-     and looking for unexpected side effects or boundary cases without being
-     constrained by a specific threat model.
+   - Anchor exploration first in any host-provided `<shannon_codemap>` static
+     `sinks.json` or `routes_static.json` entries before doing broader reads.
+   - Treat all inputs and boundaries as untrusted and potentially malformed, and
+     analyze implementation from scratch with full autonomy.
 
 4. **Report Findings:** For each potential finding, call the `report_finding`
    tool once. It records the finding at `status: PROVISIONALLY_VALID` and

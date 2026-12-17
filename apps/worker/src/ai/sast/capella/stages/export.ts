@@ -103,6 +103,7 @@ export async function runExportStage(
   const sourceLineage = input.findingsArtifact ? artifactLineage(input.findingsArtifact) : null;
   const fingerprint = buildStageFingerprint('export', identity, 'deterministic Capella SARIF export', {
     sourceStage: input.findingsStage ?? null,
+    fallbackStage: input.fallbackReduction?.stage ?? null,
     findings: sourceLineage,
     repositoryLabel: input.repositoryLabel,
   });
@@ -149,6 +150,12 @@ export async function runExportStage(
     repositoryLabel: input.repositoryLabel,
     codePathAvoids: input.codePathAvoids,
     ...(cancellationSignal && { cancellationSignal }),
+    source: {
+      kind: 'capella',
+      inputFingerprint: identity.runInputFingerprint,
+      capellaFormatVersion: input.capellaFormatVersion,
+      promptSetVersion: input.promptSetVersion,
+    },
   });
   // The exporter has written capella.sarif, but completion is not yet recorded.
   // Cancelling here leaves a reusable artifact without marking the stage complete.

@@ -35,7 +35,12 @@ export const ALL_AGENTS = [
  */
 export type AgentName = (typeof ALL_AGENTS)[number];
 
-export type PlaywrightSession = 'agent1' | 'agent2' | 'agent3' | 'agent4' | 'agent5' | 'agent6';
+/**
+ * Browser session label. The fixed `agent1`..`agent6` pool covers registry-mapped agents; the
+ * `agent-<class>-<n>` form names lane-instance exploit sessions so concurrent instances of one
+ * class never share a browser profile. Both are just label strings passed to `playwright-cli -s`.
+ */
+export type PlaywrightSession = `agent${1 | 2 | 3 | 4 | 5 | 6}` | `agent-${'misc' | VulnClass}-${number}`;
 
 import type { ActivityLogger } from './activity-logger.js';
 import type { VulnClass } from './config.js';
